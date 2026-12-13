@@ -45,7 +45,8 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
 `MAX_TURNS` (default `160`), `TOOL_RESULT_CHARS` (default `24000`),
 `RETRY_WAITS` (default `5,15,30,60,120`), `RETRY_CAP_SEC` (default `120`),
-`RETRY_BUDGET_SEC` (default `0`: wait for the task's whole time budget),
+`RETRY_BUDGET_SEC` (default `0`: wait for the task's whole time budget;
+`3600` for Claude, whose timed-out calls are billed),
 `MIN_CALL_INTERVAL_SEC` (default `0`).
 
 - Rate limits and outages (408/409/429/5xx, dropped streams) are waited out
@@ -71,6 +72,11 @@ from typing import Any
 import openai
 import parsers
 import taskbridge
+
+try:  # the HTTP library under the openai SDK: httpx2 from SDK 3 on
+  import httpx2 as httpx
+except ImportError:  # pragma: no cover
+  import httpx
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -117,7 +123,13 @@ def _int_list(text: str, default: tuple[int, ...]) -> tuple[int, ...]:
 # A Retry-After header, when the endpoint sends one, replaces the wait.
 RETRY_WAITS = _int_list(os.environ.get("RETRY_WAITS", ""), (5, 15, 30, 60, 120))
 RETRY_CAP_SEC = int(os.environ.get("RETRY_CAP_SEC", "120"))
-RETRY_BUDGET_SEC = int(os.environ.get("RETRY_BUDGET_SEC", "0"))
+# For Claude the default is an hour: a call that times out while the model
+# thinks is billed for what it generated, and the seconds such a call ran count
+# as waiting, so a call is not paid for more than two or three times.
+RETRY_BUDGET_SEC = int(
+    os.environ.get("RETRY_BUDGET_SEC")
+    or ("3600" if "claude" in MODEL.lower() else "0")
+)
 # Seconds between the starts of two model calls (0 = none): on a per-minute
 # token quota, pacing calls avoids a 429 on every second turn.
 MIN_CALL_INTERVAL_SEC = float(os.environ.get("MIN_CALL_INTERVAL_SEC", "0"))
@@ -129,6 +141,43 @@ MIN_CALL_INTERVAL_SEC = float(os.environ.get("MIN_CALL_INTERVAL_SEC", "0"))
 #   instead (0 = every read returns the full clipped text).
 # COMPACT_KEEP_OPENING: notes-compaction keeps the whole opening (instruction,
 #   brief, checklist, inventory), not only the system prompt and instruction.
+# Claude's 400 for a replayed thinking block whose conversation has changed
+BOUND_THINKING = re.compile(
+    r"Invalid `?signature`? in `?thinking`? block|bound to a different"
+    r" conversation|thinking`? blocks?[^.]{0,80}cannot be modified",
+    re.I,
+)
+# Claude counts thinking in max_tokens: the most one call may ask for, and the
+# room a short tool-free call (one_shot) gets for thinking on top of its answer
+CLAUDE_MAX_OUTPUT = 128_000
+THINKING_ROOM = 12_000
+# The most a thinking-only turn raises the output limit to: 128k tokens of
+# silent thinking outlast MODEL_TIMEOUT_SEC and the proxy's 30 minutes.
+CLAUDE_RAISED_OUTPUT = 96_000
+# After two timeouts in a row Claude's output limit is halved, down to this.
+TIMEOUT_MIN_OUTPUT = 16_000
+# Claude's notes and wrap-up calls keep tool_choice auto (a change of
+# tool_choice makes the request miss the cached conversation and pay for all
+# of it again), so the prompt says what tool_choice none says elsewhere.
+NO_TOOLS = " Do not call a tool in this reply: answer with text only."
+# Hard dollar stop per task (0 = off). Once the calls of one task (the loop, the
+# notes calls and every one_shot) have cost this much, no further model call is
+# made: the loop ends as it does when the endpoint refuses a request, and the
+# harness still verifies the files and writes the summary. The prices are US
+# dollars per million tokens: uncached input, cache read, cache write, output
+# (Claude Opus 5.5 by default; PRICE_PER_MTOK overrides them).
+TASK_BUDGET_USD = float(os.environ.get("TASK_BUDGET_USD") or 0)
+
+
+def _prices(text: str) -> tuple[float, float, float, float]:
+  try:
+    values = tuple(float(x) for x in text.split(","))
+  except ValueError:
+    values = ()
+  return values if len(values) == 4 else (4.0, 0.2, 5.0, 20.0)
+
+
+PRICE_PER_MTOK = _prices(os.environ.get("PRICE_PER_MTOK", ""))
 TEMPERATURE = os.environ.get("TEMPERATURE", "")
 READ_REPEAT_CHARS = int(os.environ.get("READ_REPEAT_CHARS", "0"))
 COMPACT_KEEP_OPENING = os.environ.get("COMPACT_KEEP_OPENING", "0") == "1"
@@ -204,11 +253,17 @@ def _endpoint() -> tuple[str | None, str]:
 
 _BASE_URL, _API_KEY = _endpoint()
 _last_call: list[float | None] = [None]  # start time of the newest model call
+# Seconds a call may stay silent. Claude Opus 5.5 streams nothing while it
+# thinks (its thinking text is omitted), so a long thinking phase must not be
+# cut and paid for again: just under the egress proxy's 30-minute idle limit.
+MODEL_TIMEOUT_SEC = float(
+    os.environ.get("MODEL_TIMEOUT_SEC") or ("1700" if CACHE_MARK else "900")
+)
 client = openai.AsyncOpenAI(
     base_url=_BASE_URL,
     api_key=_API_KEY,
     max_retries=0,
-    timeout=900,
+    timeout=MODEL_TIMEOUT_SEC,
 )
 
 MCP_DIRECT = """
@@ -377,6 +432,42 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     )
 
 
+COMBINATORS = ("anyOf", "oneOf", "allOf")
+
+
+def object_schema(schema: Any) -> dict[str, Any]:
+  """Returns an MCP tool's input schema as a function's `parameters`.
+
+  Claude refuses every request whose tools include a schema that is not an
+  object (`input_schema.type`), which would end the task at its first call: a
+  schema without that type gets it, and one that is no dictionary is replaced
+  by an object without parameters.
+
+  Args:
+    schema: The tool's `inputSchema`, as the MCP server listed it.
+
+  Returns:
+    A JSON Schema of type `object`, without `$schema`.
+  """
+  if not isinstance(schema, dict):
+    return {"type": "object", "properties": {}}
+  out = {k: v for k, v in schema.items() if k not in ("$schema", *COMBINATORS)}
+  if out.get("type") != "object":
+    out["type"] = "object"
+  if not isinstance(out.get("properties"), dict):
+    out["properties"] = {}
+  # Claude also refuses anyOf/oneOf/allOf at the top of a schema: the
+  # parameters of their object variants are offered instead, none required
+  # beyond what the schema itself requires
+  for key in COMBINATORS:
+    variants = schema.get(key)
+    for variant in variants if isinstance(variants, list) else []:
+      props = variant.get("properties") if isinstance(variant, dict) else None
+      for name, spec in (props if isinstance(props, dict) else {}).items():
+        out["properties"].setdefault(name, spec)
+  return out
+
+
 def unique_name(name: str, taken: Any) -> str:
   """Truncates `name` to 64 chars and appends `_2`, `_3`, ... if in `taken`.
 
@@ -525,6 +616,34 @@ def drop_thinking(
   return message
 
 
+def strip_thinking(messages: list[dict[str, Any]], start: int = 0) -> int:
+  """Removes thinking blocks from `messages[start:]`; returns how many went.
+
+  Claude Opus 5.5 (and other models with preserved thinking) binds each
+  thinking block to the system prompt, the tools and every message before
+  it. Once an earlier message is edited (an old tool result shortened, turns
+  replaced by notes), every later block is refused with HTTP 400 on accounts
+  the check is enforced for. Removing the trailing run of blocks, or all of
+  them, is allowed: the model loses that reasoning, the request goes through.
+
+  Args:
+    messages: The conversation, changed in place.
+    start: Index of the first edited message.
+
+  Returns:
+    The number of thinking blocks removed.
+  """
+  gone = 0
+  for m in messages[max(0, start):]:
+    if m.get("role") != "assistant":
+      continue
+    gone += len(m.get("thinking_blocks") or []) + len(
+        (m.get("provider_specific_fields") or {}).get("thinking_blocks") or []
+    )
+    drop_thinking(m)
+  return gone
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
@@ -609,6 +728,68 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           for c in m.get("tool_calls") or []
       ]
   return items
+
+
+def call_cost(usage: Any, cache_marked: bool | None = None) -> float:
+  """Returns what one model call cost in US dollars (PRICE_PER_MTOK).
+
+  `prompt_tokens` is the whole prompt, as LiteLLM reports it for Claude: the
+  cache reads and cache writes are part of it. An endpoint that does not say
+  how much it wrote to the cache (`cache_creation_input_tokens`) has its
+  uncached input priced as written when the requests carry cache marks, since
+  marked() puts a mark on the newest message: the estimate errs high, never low.
+
+  Args:
+    usage: A Chat Completions usage object, or None.
+    cache_marked: Whether the requests carry cache marks (default: CACHE_MARK).
+
+  Returns:
+    The cost in dollars; 0.0 without usage.
+  """
+  if usage is None:
+    return 0.0
+  marks = CACHE_MARK if cache_marked is None else cache_marked
+  details = getattr(usage, "prompt_tokens_details", None)
+
+  def count(*values: Any) -> int:
+    return next(
+        (
+            int(v)
+            for v in values
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        ),
+        0,
+    )
+
+  prompt = count(getattr(usage, "prompt_tokens", 0))
+  read = min(prompt, count(
+      getattr(details, "cached_tokens", 0),
+      getattr(usage, "cache_read_input_tokens", 0),
+  ))
+  write = min(prompt - read, count(
+      getattr(usage, "cache_creation_input_tokens", 0),
+      getattr(details, "cache_creation_tokens", 0),
+  ))
+  plain = prompt - read - write
+  if marks and not write:
+    write, plain = plain, 0
+  p_in, p_read, p_write, p_out = PRICE_PER_MTOK
+  return (
+      plain * p_in
+      + read * p_read
+      + write * p_write
+      + count(getattr(usage, "completion_tokens", 0)) * p_out
+  ) / 1e6
+
+
+def spent(session: Any) -> float:
+  """Dollars the model calls of this task have cost so far (call_cost)."""
+  return float(getattr(session, "spent_usd", 0.0) or 0.0)
+
+
+def over_budget(session: Any) -> bool:
+  """Whether the task has used up TASK_BUDGET_USD (never when that is 0)."""
+  return TASK_BUDGET_USD > 0 and spent(session) >= TASK_BUDGET_USD
 
 
 def chat_usage(usage: Any) -> Any:
@@ -870,6 +1051,15 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+class StreamTimeout(StreamCut):  # pylint: disable=g-bad-exception-name
+  """Raised when a stream that had started went silent past the timeout."""
+
+
+def timed_out(exc: BaseException) -> bool:
+  """Whether a failed call ran into MODEL_TIMEOUT_SEC (and may be billed)."""
+  return isinstance(exc, (openai.APITimeoutError, StreamTimeout))
+
+
 def retry_after_of(exc: BaseException) -> float | None:
   """Seconds an endpoint asked us to wait (Retry-After header), if any."""
   response = getattr(exc, "response", None)
@@ -988,6 +1178,15 @@ class Agent:
     self.retries = 0  # failed model calls that were retried
     self.ok_calls = 0  # model calls that returned a reply
     self.failure = ""  # why the loop ended without the model, if it did
+    # Claude: False once the endpoint has refused a replayed thinking block.
+    # New turns are then stored without their blocks, so the refusal (and the
+    # rewrite of the whole prompt cache that follows it) cannot come back.
+    self.keep_thinking = True
+    self.timeouts = 0  # model calls in a row that timed out
+    self.raise_output = True  # False once a timeout has lowered the limit
+    # after a failed notes call: the prompt size at which compact() is tried
+    # again (0 = at compact_at(), as usual)
+    self.compact_after = 0
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1023,6 +1222,15 @@ class Agent:
           return await self.finish(
               f"You have used all {self.max_turns} model turns of the budget."
           )
+      if over_budget(self.session):
+        # the hard dollar stop: no summary call either, which would cost a
+        # read (or, with tool_choice none, a rewrite) of the whole conversation
+        self.failure = (
+            f"the cost budget of this task (${TASK_BUDGET_USD:.2f}) was used"
+            f" up after {self.turn} turns (${spent(self.session):.2f} spent)"
+        )
+        await self.session.log(f"model loop stopped: {self.failure}")
+        return self.session.final_message
       self.turn += 1
       try:
         reply = await self.complete(head=head)
@@ -1051,7 +1259,10 @@ class Agent:
         # A turn with neither (its output went to hidden reasoning, or a content
         # filter stopped it) is not sent back: endpoints refuse an assistant
         # message with null content and no tool calls.
-        self.messages.append(reply.message())
+        message = reply.message()
+        self.messages.append(
+            message if self.keep_thinking else drop_thinking(message)
+        )
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
@@ -1082,6 +1293,22 @@ class Agent:
             continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
+        if (
+            CACHE_MARK
+            and reply.finish == "length"
+            and self.raise_output
+            and self.output_ceiling < CLAUDE_RAISED_OUTPUT
+        ):
+          # Claude spent the whole output limit thinking: the same call again
+          # would end the same way, so the next one gets twice the room (up to
+          # what still arrives before the timeout)
+          self.output_ceiling = min(
+              2 * self.output_ceiling, CLAUDE_RAISED_OUTPUT
+          )
+          await self.session.log(
+              f"turn {self.turn}: the output limit went to thinking; raised"
+              f" to {self.output_ceiling} tokens"
+          )
         self.messages.append({
             "role": "user",
             "content": (
@@ -1116,7 +1343,7 @@ class Agent:
       self.messages[-1]["content"] += note + self.hooks.after_tools(
           self.turn, left
       )
-      if self.prompt_tokens > self.compact_at():
+      if self.prompt_tokens > max(self.compact_at(), self.compact_after):
         await self.compact()
 
   async def finish(self, why: str) -> str:
@@ -1130,7 +1357,7 @@ class Agent:
     """
     self.messages.append({
         "role": "user",
-        "content": self.hooks.final_prompt(why),
+        "content": self.hooks.final_prompt(why) + (NO_TOOLS if CACHE_MARK else ""),
     })
     left = self.session.time_left()
     # the summary call gets taskbridge.time_share(left, 30) seconds, and at
@@ -1141,7 +1368,12 @@ class Agent:
     try:
       text = visible(
           (
-              await self.complete(tool_choice="none", reserve=reserve, head="")
+              # a tool call in Claude's reply is not run: only its text counts
+              await self.complete(
+                  tool_choice="auto" if CACHE_MARK else "none",
+                  reserve=reserve,
+                  head="",
+              )
           ).text
       )
     except (CutOff, openai.OpenAIError, OutOfTime):
@@ -1179,14 +1411,7 @@ class Agent:
             "function": {
                 "name": name,
                 "description": (t.get("description") or t["name"])[:1024],
-                "parameters": (
-                    {
-                        k: v
-                        for k, v in (t.get("inputSchema") or {}).items()
-                        if k != "$schema"
-                    }
-                    or {"type": "object", "properties": {}}
-                ),
+                "parameters": object_schema(t.get("inputSchema")),
             },
         }
         for name, (_, t) in self.mcp.items()
@@ -1284,12 +1509,14 @@ class Agent:
     attempt, waited = 0, 0.0
     while True:
       await self.pace()
+      started = time.monotonic()
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
         await self.record(reply)
         self.ok_calls += 1
+        self.timeouts = 0
         if attempt:
           await self.session.log(
               f"model call succeeded after {attempt} retries ({waited:.0f}s"
@@ -1311,6 +1538,12 @@ class Agent:
         failure = exc
       attempt += 1
       self.retries += 1
+      if timed_out(failure):
+        # the seconds a timed-out call ran count against the retry budget
+        waited += time.monotonic() - started
+        await self.after_timeout()
+      else:
+        self.timeouts = 0
       wait = retry_wait(attempt, retry_after_of(failure))
       status = getattr(failure, "status_code", None)
       what = (
@@ -1338,6 +1571,27 @@ class Agent:
       )
       await asyncio.sleep(wait)
       waited += wait
+
+  async def after_timeout(self) -> None:
+    """Halves Claude's output limit once two calls in a row have timed out.
+
+    The model was still thinking when the call was cut, and the same call
+    would be cut (and billed) again: with half the room it ends at its output
+    limit instead, which the loop handles. The limit is not raised again.
+    """
+    self.timeouts += 1
+    if (
+        not CACHE_MARK
+        or self.timeouts < 2
+        or self.output_ceiling <= TIMEOUT_MIN_OUTPUT
+    ):
+      return
+    self.timeouts, self.raise_output = 0, False
+    self.output_ceiling = max(TIMEOUT_MIN_OUTPUT, self.output_ceiling // 2)
+    await self.session.log(
+        "two model calls in a row timed out; the output limit is now"
+        f" {self.output_ceiling} tokens"
+    )
 
   async def pace(self) -> None:
     """Keeps MIN_CALL_INTERVAL_SEC between the starts of two model calls."""
@@ -1377,6 +1631,18 @@ class Agent:
           or (not measured and self.output_limit() < sent)
           or self.cut_unread()
       )
+    if BOUND_THINKING.search(error):
+      # a thinking block bound to a conversation that has since changed: the
+      # documented recovery is to send the history without thinking blocks
+      gone = strip_thinking(self.messages)
+      self.keep_thinking = False
+      if gone:
+        await self.session.log(
+            "thinking: the endpoint refused a replayed block; dropped all"
+            f" {gone}, and later turns are stored without theirs"
+            f" ({error[:160]})"
+        )
+        return True
     return (
         self.use_responses(error)
         or self.use_max_tokens(error)
@@ -1638,6 +1904,16 @@ class Agent:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
+    except httpx.TimeoutException as exc:
+      # the SDK wraps a timeout only until the response starts: one in the
+      # middle of a stream arrives as httpx raised it
+      raise StreamTimeout(
+          f"the stream went silent ({type(exc).__name__})"
+      ) from exc
+    except httpx.TransportError as exc:
+      raise StreamCut(
+          f"the stream broke off ({type(exc).__name__}: {str(exc)[:120]})"
+      ) from exc
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
@@ -1744,6 +2020,16 @@ class Agent:
     await self.session.usage(
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
+    if TASK_BUDGET_USD > 0:
+      before = spent(self.session)
+      after = before + call_cost(usage)
+      self.session.spent_usd = after
+      # one log line per quarter of the budget, not one per call
+      if int(4 * after / TASK_BUDGET_USD) > int(4 * before / TASK_BUDGET_USD):
+        await self.session.log(
+            f"cost: ${after:.2f} of the task's ${TASK_BUDGET_USD:.2f} budget"
+            f" spent at turn {self.turn}"
+        )
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
@@ -1928,9 +2214,9 @@ class Agent:
 
     First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
     unless `force` is `True`). If that is insufficient, summarizes older turns
-    via a model call. Claude's thinking blocks stay on the kept turns: a block's
-    signature does not depend on the turns before it, and Claude refuses a tool
-    loop whose newest turn lost its block.
+    via a model call. For Claude, thinking blocks after the first edited
+    message are removed (strip_thinking): their signatures bind the turns
+    before them, so a replayed block after an edit is refused with HTTP 400.
 
     Args:
       force: Whether compaction was triggered by a context-full error.
@@ -1947,7 +2233,12 @@ class Agent:
     cuts, size = [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
+    # Claude gets no piecemeal cuts: above the threshold they would edit the
+    # history on every turn, and each edit rewrites the prompt cache from that
+    # message on and costs the later thinking blocks. The notes replace the
+    # older turns once instead.
+    aged = [] if CACHE_MARK else results[:-KEEP_RECENT_RESULTS]
+    for n, m in results if force else aged:
       if force and self.context_window and size <= self.compact_at():
         break
       if len(m["content"]) > 600 and id(m) not in unread:
@@ -1959,7 +2250,11 @@ class Agent:
         )
         cuts.append(n)
     if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
+      gone = strip_thinking(self.messages, min(cuts)) if CACHE_MARK else 0
+      await self.session.log(
+          f"context: cut {len(cuts)} old tool results"
+          + (f", dropped {gone} later thinking blocks" if gone else "")
+      )
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
           not force
@@ -1978,29 +2273,43 @@ class Agent:
     keep = 1 + len(self.opening) if COMPACT_KEEP_OPENING else 2
     if cut < max(10, keep + 4):  # too few turns to be worth a notes call
       return bool(cuts)
+    def later() -> bool:
+      # a notes call that failed is a paid read of the whole conversation:
+      # the next one waits until the prompt has grown by a fifth
+      self.compact_after = int(
+          1.2 * max(self.prompt_tokens, self.estimate_prompt_tokens())
+      )
+      return bool(cuts)
+
     try:
       notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
-          "none",
+          self.messages[:cut]
+          + [{
+              "role": "user",
+              "content": SUMMARY_PROMPT + (NO_TOOLS if CACHE_MARK else ""),
+          }],
+          # a tool call in Claude's notes reply is not run: only its text counts
+          "auto" if CACHE_MARK else "none",
           self.finish_margin,
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
+      return later()
     await self.report(notes)
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
       )
-      return bool(cuts)
+      return later()
     text = visible(notes.text)
     if not text:
       await self.session.log(
           "context: the notes came back empty, so the turns are kept"
       )
-      return bool(cuts)
+      return later()
+    self.compact_after = 0
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     self.messages = (
@@ -2015,7 +2324,11 @@ class Agent:
         }]
         + self.messages[cut:]
     )
-    await self.session.log(f"context: replaced {cut - keep} messages with notes")
+    gone = strip_thinking(self.messages) if CACHE_MARK else 0
+    await self.session.log(
+        f"context: replaced {cut - keep} messages with notes"
+        + (f", dropped {gone} thinking blocks" if gone else "")
+    )
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
 
@@ -2072,8 +2385,14 @@ async def one_shot(
   left = session.time_left()
   if left is not None and left < reserve + 30:
     return ""
+  if over_budget(session):
+    return ""
   agent = Agent(session, system, [{"role": "user", "content": user}])
-  agent.output_ceiling = min(agent.output_ceiling, max_tokens)
+  # Claude's thinking counts against the limit: without room for it, a short
+  # answer comes back cut off or empty
+  agent.output_ceiling = min(
+      agent.output_ceiling, max_tokens + (THINKING_ROOM if CACHE_MARK else 0)
+  )
   agent.messages = [
       {"role": "system", "content": system},
       {"role": "user", "content": user},

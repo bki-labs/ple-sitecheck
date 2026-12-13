@@ -7,14 +7,20 @@
 #   VERIFY_TEMPLATE: "1", READ_REPEAT_CHARS: "4000", COMPACT_KEEP_OPENING: "1", TEMPERATURE: "0.3"
 #   variant C switches (off unless set; DESIGN.md section 12): PROVENANCE_CHECK: "1", FINISH_GATE: "1", IO_HELPERS: "1"
 #   (+ FINISH_GATE_PASSES, FINISH_GATE_TURN_FRACTION, FINISH_GATE_MINUTES, ERROR_STREAK, HELPER_PATH)
+#   variant E switches (off unless set; DESIGN.md section 14): ARCHIVE_SALVAGE: "1", STALL_NUDGE: "1",
+#   TURN_EXTEND_ROUNDS: "2", TURN_EXTEND_TURNS: "40" (+ STALL_MAX, TURN_EXTEND_TIME_SHARE)
 #   local dev:   gemini/gemini-3.8-flash, gemini/gemma-4-26b-a4b-it (AI Studio key, not submittable)
 name: ple-sitecheck
-model_api: google-cloud/gemini-3.8-flash
+model_api: google-cloud/glm-5.2
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
+  TURN_EXTEND_TURNS: "40"
+  TURN_EXTEND_ROUNDS: "2"
+  STALL_NUDGE: "1"
+  ARCHIVE_SALVAGE: "1"
   REASONING_EFFORT: "high"
   MAX_OUTPUT_TOKENS: "32000"
   COMPACT_AT_TOKENS: "200000"

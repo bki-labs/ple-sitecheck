@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -99,7 +100,7 @@ NOTES_NAME = "harness_notes.md"
 PROVENANCE_CHECK = os.environ.get("PROVENANCE_CHECK", "0") == "1"
 FINISH_GATE = os.environ.get("FINISH_GATE", "0") == "1"
 FINISH_GATE_PASSES = int(os.environ.get("FINISH_GATE_PASSES", "2"))
-FINISH_GATE_TURN_FRACTION = float(os.environ.get("FINISH_GATE_TURN_FRACTION", "0.5"))
+FINISH_GATE_TURN_FRACTION = float(os.environ.get("FINISH_GATE_TURN_FRACTION", "0.75"))
 FINISH_GATE_MINUTES = int(os.environ.get("FINISH_GATE_MINUTES", "45"))
 IO_HELPERS = os.environ.get("IO_HELPERS", "0") == "1"
 HELPER_PATH = os.environ.get("HELPER_PATH", "/tmp/ple_io.py")
@@ -119,6 +120,19 @@ IO_WRITERS = os.environ.get("IO_WRITERS", "0") == "1"
 DXF_LAYER_CHECK = os.environ.get("DXF_LAYER_CHECK", "0") == "1"
 VALUE_CHECK = os.environ.get("VALUE_CHECK", "0") == "1"
 READBACK = os.environ.get("READBACK", "0") == "1"
+# Variant E switches (all off by default; DESIGN.md section 14): what the N=3 free runs lost to the loop itself.
+#   ARCHIVE_SALVAGE: a zip deliverable that is missing while its member files are on disk is packed by the harness
+#     (at the turn budget and at the end of the run) instead of being replaced by a placeholder.
+#   STALL_NUDGE: a tool-free reply that only announces the next step ("Now let me read X:") is not a final answer;
+#     and "deliverables missing" nudges do not run out while the model keeps working and time remains.
+#   TURN_EXTEND_ROUNDS x TURN_EXTEND_TURNS: when the turn budget ends with most of the task's time unused or with
+#     verifier findings open, the harness verifies, reports, and grants more turns (0 rounds = the old behaviour).
+ARCHIVE_SALVAGE = os.environ.get("ARCHIVE_SALVAGE", "0") == "1"
+STALL_NUDGE = os.environ.get("STALL_NUDGE", "0") == "1"
+STALL_MAX = int(os.environ.get("STALL_MAX", "3"))
+TURN_EXTEND_ROUNDS = int(os.environ.get("TURN_EXTEND_ROUNDS", "0"))
+TURN_EXTEND_TURNS = int(os.environ.get("TURN_EXTEND_TURNS", "40"))
+TURN_EXTEND_TIME_SHARE = float(os.environ.get("TURN_EXTEND_TIME_SHARE", "0.5"))
 verify.LAYER_ENTITIES = DXF_LAYER_CHECK
 
 SYSTEM = """You are a senior engineer (civil/structural/mechanical/electrical as the task needs) with site experience, \
@@ -299,6 +313,35 @@ every disagreement. Check geometry against the latest revision and the measured 
 where the documents disagree.
 4. Re-open each deliverable after writing it. Then answer again with your final summary."""
 
+STALL_PROMPT = """You announced a next step but called no tool, so nothing happened: "{tail}"
+Carry that step out now with a tool call. Answer without a tool call only when the work is finished, and then with \
+the final summary, not with a plan."""
+EXTEND_PROMPT = """The planned turn budget is used, but about {minutes} minutes of the task's time remain, so you \
+have {extra} more turns (extension {n} of {max}). The harness opened your deliverables just now. {ok}
+{issues}
+Use the turns in this order: 1. make sure every required deliverable is on disk at exactly its path, complete, and \
+(for an archive) re-packed from the latest files; 2. fix the problems listed above; 3. finish the step you were on. \
+Then answer without a tool call with your final summary. Do not start optional new work."""
+_INTENT_RE = re.compile(
+    r"^(?:now[, ]+|next[, ]+|ok(?:ay)?[,.]? +|so[, ]+|first[, ]+|then[, ]+)*"
+    r"(?:let me|let's|i'll|i will|i need to|i am going to|i'm going to|i should|time to)\b", re.I
+)
+
+
+def announces_step(text: str) -> str:
+  """The closing sentence of a tool-free reply when it only announces work to come ("Let me fix that:"), else ""."""
+  text = (text or "").strip()
+  if not text or len(text) > 1500:
+    return ""
+  if text.count("\n## ") >= 2 or text.count("\n|") >= 3:
+    return ""  # a structured summary, not a plan
+  last = [l.strip() for l in text.splitlines() if l.strip()][-1]
+  tail = re.split(r"(?<=[.!?])\s+", last)[-1].strip()
+  if last.endswith(":") or _INTENT_RE.match(tail):
+    return tail[:200]
+  return ""
+
+
 CHECKLIST_SYSTEM = "You extract a precise deliverable checklist from an engineering brief and answer only with JSON."
 
 
@@ -335,9 +378,19 @@ class SiteHooks(engine.Hooks):
     # IO_HELPERS: consecutive failing bash calls, and the turn of the last hint
     self.err_streak = 0
     self.last_err_hint = -10**6
+    # variant E: consecutive announced-step replies, tool calls since the last "deliverables missing" nudge, turn
+    # extensions granted, the task's time at the start, and what the harness packed itself
+    self.stalls = 0
+    self.tools_since_continue = 0
+    self.continue_total = 0
+    self.extends = 0
+    self.total_time = session.time_left()
+    self.assembled: list[str] = []
 
   def on_tool(self, name: str, args: dict[str, Any], result: str) -> None:
     self.tools_since_gate += 1
+    self.tools_since_continue += 1
+    self.stalls = 0
     if name == "bash":
       head = (result or "")[:40]
       failed = (head.startswith("exit code") and not head.startswith("exit code 0")) or "Traceback (most recent call last)" in (result or "")
@@ -353,6 +406,12 @@ class SiteHooks(engine.Hooks):
       self.touched_notes = True
 
   async def on_final(self, text: str, turn: int) -> str | None:
+    if STALL_NUDGE and self.stalls < STALL_MAX:
+      tail = announces_step(text)
+      if tail:
+        self.stalls += 1
+        await self.session.log(f"stall: announced step without a tool call ({self.stalls}/{STALL_MAX}) at turn {turn}")
+        return STALL_PROMPT.format(tail=tail)
     report = await verify.verify(self.session, self.cl)
     self.last_report = report
     self.session.final_message = compose_final(text, report)
@@ -361,10 +420,16 @@ class SiteHooks(engine.Hooks):
     )
     ok = ("Checked: " + "; ".join(report.ok[:8])) if report.ok else ""
     blocking = [i for i in report.issues if i.startswith(("MISSING", "EMPTY", "CORRUPT"))]
+    if blocking and STALL_NUDGE and self.continues >= MAX_CONTINUES and self.tools_since_continue > 0 \
+        and self.continue_total < 6 * MAX_CONTINUES:
+      # the model is still working between the nudges: giving up now ends the run with nothing on disk
+      self.continues = MAX_CONTINUES - 1
     if blocking and self.continues < MAX_CONTINUES:
       # the model stopped (a plan, a question, a partial answer) before the
       # files exist: that is not a finish, and it does not use a repair round
       self.continues += 1
+      self.tools_since_continue = 0
+      self.continue_total += 1
       await self.session.log(f"nudge: continue {self.continues}/{MAX_CONTINUES}, {len(blocking)} deliverables missing")
       return CONTINUE_PROMPT.format(
           missing="\n".join(f"- {i}" for i in blocking[:10]), n=self.continues, max=MAX_CONTINUES
@@ -446,21 +511,52 @@ class SiteHooks(engine.Hooks):
     return REVIEW_NOTES.format(notes=self.notes_path, notes_text=text)
 
   async def on_budget(self, turn: int) -> tuple[int, str | None]:
-    """Grace turns when the budget ends with deliverables missing (once)."""
-    if self.graced or not self.cl.deliverables or GRACE_TURNS <= 0:
+    """Grace turns when the budget ends with deliverables missing (once); turn extensions (TURN_EXTEND_ROUNDS)."""
+    if not self.cl.deliverables:
+      return 0, None
+    can_grace = not self.graced and GRACE_TURNS > 0
+    can_extend = self.extends < TURN_EXTEND_ROUNDS and TURN_EXTEND_TURNS > 0
+    if not can_grace and not can_extend:
       return 0, None
     left = self.session.time_left()
     if left is not None and left < 10 * 60:
       return 0, None
-    report = await verify.verify(self.session, self.cl)
+    report = await self._verify_salvaged()
     self.last_report = report
     self.session.final_message = compose_final(self.session.final_message, report)
     blocking = [i for i in report.issues if i.startswith(("MISSING", "EMPTY", "CORRUPT"))]
-    if not blocking:
+    if blocking and can_grace:
+      self.graced = True
+      await self.session.log(f"budget: {len(blocking)} deliverables missing at turn {turn}; granting {GRACE_TURNS} turns")
+      return GRACE_TURNS, GRACE_PROMPT.format(issues="\n".join(f"- {i}" for i in blocking[:10]), extra=GRACE_TURNS)
+    if not can_extend:
       return 0, None
-    self.graced = True
-    await self.session.log(f"budget: {len(blocking)} deliverables missing at turn {turn}; granting {GRACE_TURNS} turns")
-    return GRACE_TURNS, GRACE_PROMPT.format(issues="\n".join(f"- {i}" for i in blocking[:10]), extra=GRACE_TURNS)
+    share = (left / self.total_time) if left is not None and self.total_time else None
+    open_issues = [i for i in report.issues if not i.startswith(verify.UNSOURCED)]
+    if not open_issues and (share is None or share < TURN_EXTEND_TIME_SHARE):
+      return 0, None
+    self.extends += 1
+    await self.session.log(
+        f"budget: extension {self.extends}/{TURN_EXTEND_ROUNDS} at turn {turn}: {TURN_EXTEND_TURNS} turns,"
+        f" {len(open_issues)} open finding(s), time left {'n/a' if share is None else f'{share:.0%}'}"
+    )
+    return TURN_EXTEND_TURNS, EXTEND_PROMPT.format(
+        minutes=int(left // 60) if left is not None else "many", extra=TURN_EXTEND_TURNS, n=self.extends,
+        max=TURN_EXTEND_ROUNDS, ok=("Checked: " + "; ".join(report.ok[:8]) + ".") if report.ok else "",
+        issues=("Problems it found, which the grader would also see:\n" + "\n".join(f"- {i}" for i in open_issues[:12]))
+        if open_issues else "It found no problem in the files' shape; the open work is the engineering content.",
+    ) + ("\n" + "\n".join(f"[harness: {n}. Check that archive and re-pack it after any change.]" for n in self.assembled[-2:])
+         if self.assembled else "")
+
+  async def _verify_salvaged(self) -> verify.Report:
+    """verify(); with ARCHIVE_SALVAGE a missing archive whose members are on disk is packed first."""
+    report = await verify.verify(self.session, self.cl)
+    if ARCHIVE_SALVAGE and report.issues:
+      notes = await verify.assemble_archives(self.session, self.cl, report)
+      if notes:
+        self.assembled += notes
+        report = await verify.verify(self.session, self.cl)
+    return report
 
   def _time_for_review(self) -> bool:
     left = self.session.time_left()
@@ -497,14 +593,24 @@ class SiteHooks(engine.Hooks):
     return ("\n" + "\n".join(notes)) if notes else ""
 
 
-def compose_final(text: str, report: verify.Report | None, failure: str = "") -> str:
+_HARNESS_BLOCK_RE = re.compile(
+    r"\n*\s*---\n(?:Harness note: |Files delivered \(opened and parsed by the harness|Known gaps at the end of the run:)"
+)
+
+
+def compose_final(text: str, report: verify.Report | None, failure: str = "", notes: list[str] | None = None) -> str:
   """Model text plus the harness's verified file list (the judge reads both)."""
   text = (text or "").strip()
+  cut = _HARNESS_BLOCK_RE.search("\n" + text)
+  if cut:  # a block composed earlier in the run (grace turns, an interim verify): keep one, the newest
+    text = ("\n" + text)[:cut.start()].strip()
   block = verify.summary_lines(report) if report else ""
   if not text:
     text = "The run ended before the model wrote its summary."
   if failure:
     block = (f"Harness note: the model loop ended without a result: {failure}\n" + block).strip()
+  if notes:
+    block = ("\n".join(f"Harness note: {n}." for n in notes) + "\n" + block).strip()
   return text + ("\n\n---\n" + block if block else "")
 
 
@@ -528,6 +634,19 @@ async def install_helper(session: taskbridge.Session) -> bool:
     return False
   await session.log(f"helper: {HELPER_PATH} written ({len(data)} bytes)")
   return True
+
+
+def drop_brief_files(cl: checklist_mod.Checklist, files: list[str]) -> int:
+  """A brief file that was in the workspace before the run (Task.md, README.md, ...) is an input: the triage quotes
+  it under its path, and that path must not be read back as a deliverable."""
+  present = set(files)
+  keep = [
+      d for d in cl.deliverables
+      if not (d.path in present and d.path.rsplit("/", 1)[-1].lower() in triage.BRIEF_NAMES)
+  ]
+  dropped = len(cl.deliverables) - len(keep)
+  cl.deliverables = keep
+  return dropped
 
 
 def notes_path_for(cl: checklist_mod.Checklist) -> str:
@@ -606,6 +725,9 @@ async def solve(session: taskbridge.Session) -> str:
     )
     added = checklist_mod.merge_model(cl, text) if text else 0
     how = f", refined by the model (+{added})" if text else ""
+  dropped = drop_brief_files(cl, files)
+  if dropped:
+    await session.log(f"checklist: {dropped} brief file(s) of the workspace are inputs, not deliverables")
   await session.log(
       f"checklist: {len(cl.deliverables)} deliverables: " + ", ".join(d.path for d in cl.deliverables)[:1500]
   )
@@ -667,14 +789,14 @@ async def solve(session: taskbridge.Session) -> str:
   left = session.time_left()
   if (report is None or report.issues) and (left is None or left > 4) and not failure.startswith("task container"):
     try:
-      report = await verify.verify(session, cl)
+      report = await hooks._verify_salvaged()  # pylint: disable=protected-access
       if PLACEHOLDER_DELIVERABLES and report.issues and (left is None or left > 3):
         why = failure or "the model answered without producing it"
         if await verify.write_placeholders(session, cl, report, why):
           report = await verify.verify(session, cl)
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
-  final = compose_final(text, report, failure)
+  final = compose_final(text, report, failure, hooks.assembled)
   session.final_message = final
   await session.log(
       f"done after {time.monotonic() - t0:.0f}s, {agent.turn} turns, {agent.retries} retried calls"

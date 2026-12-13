@@ -172,6 +172,15 @@ wait_port $((SRV_PORT+9)) || { echo "serve.py did not listen"; exit 1; }
 $PY tests/fake_evaluator.py --port $((SRV_PORT+9)) --workdir "$WORK" --setup --agent-timeout 3600   --path-prepend "$VENV_BIN" --expect-usage --forbid-final "<thought>" "UNSOURCED" "VALUES"   --expect-final "appears in a project document"   --expect output/report.md output/schedule.xlsx output/memo.docx   --expect-log "helper: ${HELPER_PATH:-/tmp/ple_io.py} written" "provenance: corpus of" "finish gate: pass 1/2" "verify: 3 ok, 0 issues" || status=1
 kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.5
 
+echo; echo "### 11. variant E switches (ARCHIVE_SALVAGE, STALL_NUDGE, TURN_EXTEND_ROUNDS): the normal scenario must still finish with every file"
+rm -rf "$WORK"; mkdir -p "$WORK"
+MOCK_WORKDIR="$PWD/$WORK" $PY tests/mock_model.py --port $((MOCK_PORT+9)) & pids+=($!)
+wait_port $((MOCK_PORT+9)) || { echo "mock model did not start"; exit 1; }
+MODEL_BASE_URL=http://127.0.0.1:$((MOCK_PORT+9))/v1 MODEL_API_KEY=mock MODEL_NAME=mock-flash PORT=$((SRV_PORT+10))   MAX_TURNS=20 ARCHIVE_SALVAGE=1 STALL_NUDGE=1 TURN_EXTEND_ROUNDS=2 TURN_EXTEND_TURNS=10 $PY serve.py & pids+=($!)
+wait_port $((SRV_PORT+10)) || { echo "serve.py did not listen"; exit 1; }
+$PY tests/fake_evaluator.py --port $((SRV_PORT+10)) --workdir "$WORK" --setup --agent-timeout 3600   --path-prepend "$VENV_BIN" --expect-usage --forbid-final "<thought>"   --expect output/report.md output/schedule.xlsx output/memo.docx   --expect-log "checklist: 3 deliverables" "verify: 3 ok, 0 issues" || status=1
+kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.5
+
 if [ "${1:-}" = "--real" ]; then
   echo; echo "### 4. real model smoke (MODEL_NAME=$MODEL_NAME): tiny task, few turns"
   rm -rf "$WORK"; mkdir -p "$WORK"

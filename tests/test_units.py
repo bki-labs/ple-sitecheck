@@ -330,6 +330,46 @@ async def main() -> int:
   m_off = await compacted(False)
   check(m_off[2]["content"].startswith("Your notes"), "default compaction keeps only the system prompt and instruction (unchanged behaviour)")
 
+  # 10b. Claude: no piecemeal cuts of old tool results (each is a history edit); the notes replace the turns once,
+  # and no thinking block is replayed after them
+  async def claude_compacted(force: bool) -> tuple[engine.Agent, list[str]]:
+    a = engine.Agent(StubSession({}), "sys", [{"role": "user", "content": "INSTRUCTION"}])
+    a.messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "INSTRUCTION"}]
+    for i in range(20):
+      a.messages.append({"role": "assistant", "content": None, "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": f"s{i}"}],
+                         "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]})
+      a.messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": "x" * 2000})
+    sent: list[str] = []
+
+    async def notes(messages, *args, **kwargs):
+      sent.append(messages[3]["content"])
+      r = engine.Reply()
+      r.text, r.finish = "NOTES", "stop"
+      return r
+
+    a.stream = notes
+    engine.CACHE_MARK = True
+    try:
+      await a.compact(force=force)
+    finally:
+      engine.CACHE_MARK = False
+    return a, sent
+
+  a10, sent10 = await claude_compacted(False)
+  check(bool(sent10) and len(sent10[0]) == 2000, "Claude: the notes call sees the old tool results uncut (no piecemeal edit before it)")
+  check(a10.messages[2]["content"].startswith("Your notes") and len(a10.messages) == 9, f"Claude: the older turns are replaced by notes once: {len(a10.messages)} messages")
+  check(not any(m.get("thinking_blocks") for m in a10.messages), "Claude: no thinking block is replayed after the notes")
+  a10f, _ = await claude_compacted(True)
+  cut10 = [n for n, m in enumerate(a10f.messages) if m["role"] == "tool" and m["content"].endswith("...]")]
+  check(bool(cut10) and not any(m.get("thinking_blocks") for m in a10f.messages[min(cut10):]), "Claude: a forced cut (context full) drops the thinking blocks after the first edited result")
+  check(engine.object_schema(None) == {"type": "object", "properties": {}} and engine.object_schema({"$schema": "x", "properties": {"a": {"type": "string"}}}) == {"properties": {"a": {"type": "string"}}, "type": "object"},
+        "an MCP tool schema without type object gets it (Claude refuses the whole request otherwise)")
+  a10r = engine.Agent(StubSession({}), "sys", [])
+  a10r.messages = [{"role": "assistant", "content": "t", "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "s"}]}]
+  err10 = "messages.7.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+  check(await a10r.remedy(err10) and not a10r.messages[0]["thinking_blocks"], "a refused thinking block: all blocks are dropped and the call repeated")
+  check(not await a10r.remedy(err10), "the same refusal with no block left is not repeated")
+
   # 11. NOTES_PHASE: the notes path and the read-sweep nudge
   cl11 = checklist.extract("Save the files that make up your answer under `output/` in this workspace.", "/app/files")
   check(harness.notes_path_for(cl11) == "/app/files/harness_notes.md", f"notes live next to the brief: {harness.notes_path_for(cl11)}")
@@ -426,7 +466,9 @@ async def main() -> int:
     g.on_tool("bash", {"command": "python3 x.py"}, "exit code 0\nok")
     check(await g.on_final("done", 45) is None, "FINISH_GATE_PASSES bounds the passes")
     late = harness.SiteHooks(GateSession({"/app/out/parts_plan.xlsx": zones}, 3 * 3600), cl13)
-    check(await late.on_final("done", 60) is None, "past half the turn budget the answer is accepted")
+    check(await late.on_final("done", 80) is None, "past three quarters of the turn budget the answer is accepted")
+    mid = harness.SiteHooks(GateSession({"/app/out/parts_plan.xlsx": zones}, 3 * 3600), cl13)
+    check(await mid.on_final("done", 60) is not None, "at 60 of 100 turns the gate is still open (review rounds end past half the budget)")
     short = harness.SiteHooks(GateSession({"/app/out/parts_plan.xlsx": zones}, 30 * 60), cl13)
     check(await short.on_final("done", 10) is None, "with under FINISH_GATE_MINUTES left the answer is accepted")
   finally:
@@ -542,6 +584,7 @@ async def main() -> int:
 
   # VALUE_CHECK: empty columns, text under unit headers or unit keys, duplicate keys; READBACK echo
   check(verify.unit_of("load_plf") == "plf" and verify.unit_of("Width (mm)") == "mm" and verify.unit_of("K_FT") == "ft" and verify.unit_of("qty") == "" and verify.unit_of("item_id") == "" and verify.unit_of("ft") == "", "unit_of reads the unit a header ends with, and nothing else")
+  check(verify.as_number("1/2") == 0.5 and verify.as_number("1-1/4") == 1.25 and verify.as_number("2 1/2") == 2.5 and verify.as_number("1/0") is None and verify.as_number("36/7/4") is None, "as_number reads fractional trade sizes as numbers")
   check(verify.as_number("1,250.5") == 1250.5 and verify.as_number(" 12 ") == 12 and verify.as_number("12 x 8") is None and verify.as_number(True) is None and verify.as_number("") is None, "as_number parses numbers with separators and rejects text")
   wb15 = openpyxl.Workbook()
   ws = wb15.active
@@ -568,6 +611,18 @@ async def main() -> int:
   repc = verify.Report([], [])
   verify._check_bytes(d15x.path, clean, d15x, repc.issues, repc.ok, report=repc)  # pylint: disable=protected-access
   check(verify.value_issues(repc) == [], "a clean table has no VALUES finding (numbers stored as text count as numbers)")
+  # false findings seen in real runs: unit strings read as designations, repeats under a non-key first column, long-format tables
+  check(all(verify.unit_expression(u) and not verify.designation_like(u) for u in ("USD/sf", "in^2", "kips/ft", "kN/m2")), "unit strings are not designations")
+  check(all(verify.designation_like(d) and not verify.unit_expression(d) for d in ("36/7", "W12x26", "A/B", "20GA")), "designations are not taken for units")
+  check(verify._squash("PL8×5/8") == verify._squash("PL8x5/8"), "a multiplication sign squashes like x")  # pylint: disable=protected-access
+  def _vi(rows):
+    rep = verify.Report([], [])
+    verify._check_bytes(d15x.path, book(rows, title="T"), d15x, rep.issues, rep.ok, report=rep)  # pylint: disable=protected-access
+    return verify.value_issues(rep)
+  check(_vi([["document", "pages"], ["RPT-2031-04", 3], ["RPT-2031-04", 5], ["LTR-019", 1], ["SCH-A7", 2]]) == [], "repeats under a first column that names no key are not duplicate keys")
+  long_rows = [["wall_id", "case", "shear_kN"]] + [[w, c, 10.0] for w in ("W1", "W2", "W3") for c in ("C1", "C2", "C3", "C4")]
+  check(_vi(long_rows) == [], "a long-format table (one row per key x case) has no duplicate-key finding")
+  check(any("row key(s) ['W1']" in i for i in _vi([["wall_id", "shear_kN", "len_m"], ["W1", 1.0, 5.0], ["W1", 2.0, 6.0], ["W2", 3.0, 7.0], ["W3", 4.0, 8.0]])), "a repeated key under a key-named column is still reported")
   rb = verify.readback_lines(rep15)
   check("sheet `Params`: K_FT=12 x 8, PRESSURE_PSF=7.25, FACTOR=n/a" in rb and "sheet `Items`: span_ft 26..30 (3); load_psf 40..50 (3)" in rb, f"readback echoes key/value sheets in full and min..max of unit columns: {rb}")
   rep15.issues += vi
@@ -595,6 +650,462 @@ async def main() -> int:
   finally:
     harness.IO_WRITERS = False
   check("write-dxf" not in rules_off and rules_on.startswith(rules_off) and "write-dxf SPEC.json OUT.dxf" in rules_on and "ple_io.dxf_write" in rules_on and "/tmp/ple_io.py" in rules_on, "IO_WRITERS appends the writer commands to the helper rules")
+
+  # ---- variant E (DESIGN.md section 14): header rows named without a sheet, archive salvage, stalls, turn extensions
+  import json as _json  # pylint: disable=g-import-not-at-top
+  import subprocess as _sp  # pylint: disable=g-import-not-at-top
+  import tempfile as _tf  # pylint: disable=g-import-not-at-top
+  import zipfile as _zf  # pylint: disable=g-import-not-at-top
+
+  def _book(sheets):
+    import openpyxl  # pylint: disable=g-import-not-at-top
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for title, rows in sheets.items():
+      ws = wb.create_sheet(title)
+      for r in rows:
+        ws.append(r)
+    b = io.BytesIO()
+    wb.save(b)
+    return b.getvalue()
+
+  brief16 = (
+      "Write `output/package.zip` with the files below.\n\n### 1. `items.csv`\n\nOne row per item. Columns, exactly\n"
+      "these names:\n\n```\nitem, length_m, size, note\n```\n\n### 2. `log.xlsx`\n\nOne requirement per row, in a sheet whose header\n"
+      "row carries exactly these columns:\n\n```\nreq_id, document, clause, value\n```\n"
+  )
+  cl16 = checklist.extract(brief16, "/app")
+  z16 = cl16.deliverables[0]
+  check(z16.sheets.get("items.csv::*") == ["item", "length_m", "size", "note"] and z16.sheets.get("log.xlsx::*") == ["req_id", "document", "clause", "value"], f"a fenced column list after a wrapped 'columns ...:' phrase is read for csv and xlsx members: {z16.sheets}")
+
+  def _issues16(csv_text, book):
+    buf = io.BytesIO()
+    with _zf.ZipFile(buf, "w") as zf:
+      zf.writestr("items.csv", csv_text)
+      zf.writestr("log.xlsx", book)
+    rep = verify.Report([], [])
+    verify._check_bytes(z16.path, buf.getvalue(), z16, rep.issues, rep.ok, report=rep)  # pylint: disable=protected-access
+    return rep.issues
+  good_csv = "item,length_m,size,note\nA1,2.5,M12,ok\n"
+  good_book = _book({"Log": [["req_id", "document", "clause", "value"], ["R-1", "Spec 01", "2.1", 3]]})
+  check(_issues16(good_csv, good_book) == [], f"a header on any sheet satisfies a header named without a sheet: {_issues16(good_csv, good_book)}")
+  bare = _issues16(good_csv, _book({"Log": [["R-1", "Spec 01", "2.1", 3], ["R-2", "Spec 01", "2.2", 4]]}))
+  check(len(bare) == 1 and "no sheet has the header row" in bare[0] and "sheet `*`" not in bare[0], f"a workbook without the header row is reported as that, not as a missing sheet named *: {bare}")
+  part = _issues16(good_csv, _book({"Log": [["req_id", "document", "value"], ["R-1", "Spec 01", 3]]}))
+  check(len(part) == 1 and "header lacks columns ['clause']" in part[0], f"a partly matching header names the missing columns: {part}")
+  ren = _issues16("item,length,size,note\nA1,2.5,M12,ok\n", good_book)
+  check(len(ren) == 1 and "items.csv" in ren[0] and "['length_m']" in ren[0], f"a renamed CSV column is reported: {ren}")
+
+  # the salvage script, run for real in a temp folder: members in the output folder and in a mistyped sibling folder
+  with _tf.TemporaryDirectory() as tmp:
+    out, wrong = pathlib.Path(tmp) / "work" / "output", pathlib.Path(tmp) / "work_typo" / "output"
+    out.mkdir(parents=True)
+    wrong.mkdir(parents=True)
+    (out / "items.csv").write_text(good_csv)
+    (wrong / "log.xlsx").write_bytes(good_book)
+    (wrong / "items.csv").write_text("old")
+    _os.utime(wrong / "items.csv", (1, 1))
+    target = str(out / "package.zip")
+
+    def _run(members, roots):
+      res = _sp.run(["bash", "-c", verify.assemble_command(target, members, roots)], capture_output=True, text=True, check=False)
+      return _json.loads(res.stdout.strip().splitlines()[-1])
+    got = _run(["items.csv", "log.xlsx", "basis.md"], [str(out), tmp])
+    names = _zf.ZipFile(target).namelist()
+    check(sorted(names) == ["items.csv", "log.xlsx"] and got["missing"] == ["basis.md"] and got["packed"]["items.csv"] == str(out / "items.csv") and _zf.ZipFile(target).read("items.csv").decode() == good_csv, f"the archive is packed from members found by name, the copy next to the archive first: {got}")
+    again = _run(["items.csv", "log.xlsx"], [str(out), tmp])
+    check(again["skipped"] and not again["packed"], f"a real archive at the path is never rebuilt: {again}")
+    pathlib.Path(target).write_bytes(verify.placeholder_bytes(target, "test"))
+    over = _run(["items.csv", "log.xlsx"], [str(out), tmp])
+    check(sorted(over["packed"]) == ["items.csv", "log.xlsx"] and "PLACEHOLDER_README.txt" not in _zf.ZipFile(target).namelist(), "a placeholder archive is replaced by the packed one")
+    pathlib.Path(target).unlink()
+    loose = _run([], [str(out)])
+    check(list(loose["packed"]) == ["items.csv"], f"without a member list the files next to the archive are packed: {loose}")
+    pathlib.Path(target).unlink()
+    (out / "items.csv").unlink()
+    none = _run(["basis.md"], [str(out)])
+    check(not none["packed"] and not pathlib.Path(target).exists(), "nothing on disk: no archive is written")
+
+    # the hooks around it: the session runs commands in the temp folder
+    class ExecSession(GateSession):
+      async def exec(self, command, timeout_sec=120):
+        res = _sp.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+        return {"ok": True, "exit_code": res.returncode, "output": res.stdout + res.stderr}
+
+      async def read_result(self, path):
+        p = pathlib.Path(path)
+        if not p.is_file():
+          return {"ok": False}
+        import base64  # pylint: disable=g-import-not-at-top
+        data = p.read_bytes()
+        return {"ok": True, "size": len(data), "content_b64": base64.b64encode(data).decode()}
+
+    (out / "items.csv").write_text(good_csv)
+    cl17 = checklist.Checklist(workdir=tmp, base=tmp, deliverables=[checklist.Deliverable(path=target, kind="zip", members=["items.csv", "log.xlsx"])])
+    harness.ARCHIVE_SALVAGE, harness.TURN_EXTEND_ROUNDS, harness.TURN_EXTEND_TURNS = True, 2, 40
+    try:
+      hs = harness.SiteHooks(ExecSession({}, 5 * 3600), cl17)
+      hs.graced = True  # the grace turns are spent: the old loop ended here with a placeholder
+      extra, msg = await hs.on_budget(172)
+      check(extra == 40 and msg is not None and "extension 1 of 2" in msg and "packed by the harness" in msg and pathlib.Path(target).is_file(), f"at the turn budget the missing archive is packed and more turns are granted: {extra} {msg}")
+      extra2, msg2 = await hs.on_budget(212)
+      extra3, _ = await hs.on_budget(252)
+      check(extra2 == 40 and "extension 2 of 2" in (msg2 or "") and extra3 == 0, "TURN_EXTEND_ROUNDS bounds the extensions")
+      final = harness.compose_final("Let me pack it:", hs.last_report, "", hs.assembled)
+      check("Harness note: package.zip was packed by the harness" in final, f"the final message says the harness packed the archive: {final}")
+      low = harness.SiteHooks(ExecSession({}, 5 * 3600), cl17)
+      low.graced, low.total_time = True, 20 * 3600
+      (wrong / "log.xlsx").unlink()
+      pathlib.Path(target).unlink()
+      extra4, msg4 = await low.on_budget(160)
+      check(extra4 == 40 and "lacks required member `log.xlsx`" in (msg4 or ""), f"open findings alone open an extension: {msg4}")
+    finally:
+      harness.ARCHIVE_SALVAGE, harness.TURN_EXTEND_ROUNDS = False, 0
+    quiet = harness.SiteHooks(ExecSession({}, 5 * 3600), cl17)
+    quiet.graced = True
+    check(await quiet.on_budget(172) == (0, None), "with the switches off the turn budget ends the run as before")
+
+  # complete files, most of the time unused: one extension; most of the time used: none
+  cl18 = checklist.Checklist(workdir="/app", base="/app", deliverables=[checklist.Deliverable(path="/app/out/book.xlsx", kind="xlsx")])
+  harness.TURN_EXTEND_ROUNDS = 1
+  try:
+    early = harness.SiteHooks(GateSession({"/app/out/book.xlsx": good_book}, 5 * 3600), cl18)
+    early.session.left = 4 * 3600
+    e_extra, e_msg = await early.on_budget(160)
+    check(e_extra == harness.TURN_EXTEND_TURNS and "no problem in the files' shape" in (e_msg or ""), f"80% of the time left and clean files: extension granted: {e_msg}")
+    late18 = harness.SiteHooks(GateSession({"/app/out/book.xlsx": good_book}, 5 * 3600), cl18)
+    late18.session.left = 1 * 3600
+    check(await late18.on_budget(160) == (0, None), "20% of the time left and clean files: no extension")
+  finally:
+    harness.TURN_EXTEND_ROUNDS = 0
+
+  # STALL_NUDGE: an announced step is sent back; a summary is not; nudges for missing files last while the model works
+  check(harness.announces_step("The totals are zero. Let me fix that:") == "Let me fix that:" and harness.announces_step("Now let me read the catalogue to see the options.") != "", "announces_step() sees a closing 'let me ...' sentence")
+  check(harness.announces_step("## Deliverables\n\n- a.xlsx\n\n## Key results\n\n- 12 kN\n\n## Basis\n\nLet me know if anything is unclear.") == "" and harness.announces_step("All files are written and checked.") == "", "announces_step() leaves a summary alone")
+  harness.STALL_NUDGE, harness.ENG_REVIEW = True, False
+  try:
+    st = harness.SiteHooks(GateSession({}, 3 * 3600), cl18)
+    fb = [await st.on_final("Now let me read the catalogue:", t) for t in (5, 6, 7)]
+    check(all(f and "called no tool" in f for f in fb) and st.continues == 0, "three announced steps in a row are sent back without using a continue nudge")
+    fourth = await st.on_final("Now let me read the catalogue:", 8)
+    check(fourth is not None and "do not exist yet" in fourth, "after STALL_MAX the reply goes through the normal checks")
+    for turn in range(9, 9 + 3 * harness.MAX_CONTINUES):
+      st.on_tool("bash", {"command": "ls"}, "exit code 0")
+      nudge = await st.on_final("The inputs are read. Writing takes longer than planned.", turn)
+    check(nudge is not None and "do not exist yet" in nudge, "missing-deliverable nudges do not run out while tool calls happen between them")
+    idle = [await st.on_final("Still thinking about it.", 40 + i) for i in range(harness.MAX_CONTINUES + 3)]
+    check(idle[-1] is None or "do not exist yet" not in idle[-1], "without tool calls between them the nudges still end")
+  finally:
+    harness.STALL_NUDGE, harness.ENG_REVIEW = False, True
+  rep18 = verify.Report([], ["/app/out/book.xlsx: workbook, sheets Log (2 rows)"])
+  once = harness.compose_final("Summary text.", rep18)
+  twice = harness.compose_final(once, rep18)
+  check(twice == once and twice.count("Files delivered") == 1, "compose_final() keeps one harness block when it is applied twice")
+
+  # IFC: a project without a resolvable length unit is reported (a unit gate rejects such a file outright)
+  import ifcopenshell as _ifc  # pylint: disable=g-import-not-at-top
+
+  def _ifc_bytes(with_unit):
+    f = _ifc.file(schema="IFC4")
+    units = f.createIfcUnitAssignment([f.createIfcSIUnit(None, "LENGTHUNIT", "MILLI", "METRE")]) if with_unit else None
+    proj = f.createIfcProject(_ifc.guid.new(), None, "P", None, None, None, None, None, units)
+    site = f.createIfcSite(_ifc.guid.new(), None, "S")
+    f.createIfcRelAggregates(_ifc.guid.new(), None, None, None, proj, [site])
+    return f.to_string().encode()
+  dm = checklist.Deliverable(path="/app/out/model.ifc", kind="ifc")
+  r_no, r_yes = verify.Report([], []), verify.Report([], [])
+  verify._check_bytes(dm.path, _ifc_bytes(False), dm, r_no.issues, r_no.ok, report=r_no)  # pylint: disable=protected-access
+  verify._check_bytes(dm.path, _ifc_bytes(True), dm, r_yes.issues, r_yes.ok, report=r_yes)  # pylint: disable=protected-access
+  check(any("no length unit" in i for i in r_no.issues) and not any("no length unit" in i for i in r_yes.issues), f"an IFC project without a length unit is reported, one with it is not: {r_no.issues} / {r_yes.issues}")
+
+  # a brief file already in the workspace is never a deliverable
+  cl19 = checklist.Checklist(workdir="/app", base="/app", deliverables=[checklist.Deliverable(path="/app/Task.md", kind="md"), checklist.Deliverable(path="/app/out/README.md", kind="md"), checklist.Deliverable(path="/app/out/model.ifc", kind="ifc")])
+  n19 = harness.drop_brief_files(cl19, ["/app/Task.md", "/app/in/a.pdf"])
+  check(n19 == 1 and [d.path for d in cl19.deliverables] == ["/app/out/README.md", "/app/out/model.ifc"], "a brief file already in the workspace is dropped from the checklist; a README the task asks for is kept")
+
+  # 20. the dollar stops: TASK_BUDGET_USD in the engine (per task), scripts/opus_budget_guard.py at the proxy (per run)
+  import importlib.util  # pylint: disable=g-import-not-at-top
+  import json  # pylint: disable=g-import-not-at-top
+  import os  # pylint: disable=g-import-not-at-top
+  import tempfile  # pylint: disable=g-import-not-at-top
+  import types  # pylint: disable=g-import-not-at-top
+
+  def usage20(prompt, out, read=0, write=None):
+    u = types.SimpleNamespace(prompt_tokens=prompt, completion_tokens=out, prompt_tokens_details=types.SimpleNamespace(cached_tokens=read))
+    if write is not None:
+      u.cache_creation_input_tokens = write
+    return u
+
+  c20 = engine.call_cost(usage20(300_000, 2_000, read=290_000, write=8_000), cache_marked=True)
+  check(abs(c20 - (2_000 * 4 + 290_000 * 0.2 + 8_000 * 5 + 2_000 * 20) / 1e6) < 1e-9, f"call cost: input, cache read, cache write and output each at their own price: ${c20:.4f}")
+  check(abs(engine.call_cost(usage20(100_000, 0, read=90_000), cache_marked=True) - (90_000 * 0.2 + 10_000 * 5) / 1e6) < 1e-9,
+        "call cost: with cache marks and no write count, the uncached input is priced as a cache write (errs high)")
+  check(abs(engine.call_cost(usage20(100_000, 30_000), cache_marked=False) - 1.0) < 1e-9 and engine.call_cost(None) == 0.0, "call cost: no cache marks, no usage")
+
+  class PaidSession(StubSession):
+    def __init__(self):
+      super().__init__({})
+      self.reported, self.logs = 0, []
+
+    async def usage(self, *args):
+      self.reported += 1
+
+    async def log(self, text):
+      self.logs.append(text)
+
+  async def budget_run(budget: float) -> tuple[engine.Agent, PaidSession, str]:
+    sess = PaidSession()
+    sess.final_message = "FALLBACK"
+    a = engine.Agent(sess, "sys", [{"role": "user", "content": "INSTRUCTION"}], max_turns=5)
+
+    async def paid(messages, *args, **kwargs):
+      r = engine.Reply()
+      r.finish, r.usage = "tool_calls", usage20(100_000, 30_000)  # $1.00 a call without cache marks
+      r.calls[0] = {"id": f"c{a.turn}", "name": "mcp_find", "arguments": '{"query": "x"}', "extra": {}, "function_extra": {}}
+      return r
+
+    async def no_finish(why):
+      return "FINISHED"
+
+    a.stream, a.finish = paid, no_finish
+    engine.TASK_BUDGET_USD = budget
+    try:
+      text = await a.run()
+    finally:
+      engine.TASK_BUDGET_USD = 0.0
+    return a, sess, text
+
+  a20, s20, t20 = await budget_run(2.5)
+  check(a20.turn == 3 and s20.reported == 3 and abs(engine.spent(s20) - 3.0) < 1e-9, f"task budget $2.50 at $1.00 a call: stopped after {a20.turn} calls, ${engine.spent(s20):.2f} spent")
+  check(t20 == "FALLBACK" and "cost budget" in a20.failure and any("model loop stopped" in l for l in s20.logs), "task budget: the loop ends without a summary call, with the reason in Agent.failure and the log")
+  a20b, s20b, t20b = await budget_run(0)
+  check(a20b.turn == 5 and t20b == "FINISHED" and not a20b.failure and engine.spent(s20b) == 0.0, "no task budget (the default): the loop runs to its turn limit as before, nothing is tallied")
+  s20c = PaidSession()
+  s20c.spent_usd = 9.0
+  engine.TASK_BUDGET_USD = 5.0
+  try:
+    check(await engine.one_shot(s20c, "sys", "user") == "", "task budget: a one_shot after the stop makes no call")
+  finally:
+    engine.TASK_BUDGET_USD = 0.0
+
+  spec20 = importlib.util.spec_from_file_location("opus_budget_guard", str(pathlib.Path(__file__).resolve().parent.parent / "scripts" / "opus_budget_guard.py"))
+  guard = importlib.util.module_from_spec(spec20)
+  spec20.loader.exec_module(guard)
+  chat20 = {"prompt_tokens": 300_000, "completion_tokens": 2_000, "prompt_tokens_details": {"cached_tokens": 290_000}, "cache_creation_input_tokens": 8_000}
+  check(abs(guard.cost(chat20, "claude-opus-5-5") - c20) < 1e-9, "guard: the same call costs the same in the guard's ledger as in the engine")
+  anth20 = {"input_tokens": 2_000, "output_tokens": 2_000, "cache_read_input_tokens": 290_000, "cache_creation_input_tokens": 8_000}
+  check(abs(guard.cost(anth20, "vertex_ai/claude-opus-5-5") - c20) < 1e-9, "guard: Anthropic Messages usage (input_tokens without the cache) gives the same dollars")
+  check(guard.cost(usage20(1_000_000, 0), "gemini-3.1-pro-preview") == 1.0, "guard: usage objects are read like dicts; other models get the ceiling price")
+  with tempfile.TemporaryDirectory() as d20:
+    led = os.path.join(d20, "ledger.jsonl")
+    tally = guard.Tally(led)
+    check(tally.read() == 0.0 and guard.total(led) == (0.0, 0), "guard: a ledger that does not exist yet is $0")
+    for _ in range(3):
+      guard.append(led, guard.entry("claude-opus-5-5", chat20))
+    with open(led, "ab") as fh:
+      fh.write(b'{"usd": 99')  # a line still being written
+    check(abs(tally.read() - 3 * c20) < 1e-5 and tally.calls == 3 and abs(guard.total(led)[0] - 3 * c20) < 1e-5, f"guard: the ledger adds up, a torn line is not counted: ${tally.usd:.4f}")
+    line20 = json.loads(open(led, encoding="utf-8").readline())
+    check(set(line20) == {"t", "model", "input", "cache_read", "cache_write", "output", "usd"}, "guard: a ledger line holds tokens and dollars, no message content")
+    check(guard.refused("claude-opus-5-5", 0.19, 0.2) == "" and "budget guard" in guard.refused("claude-opus-5-5", 0.2, 0.2) and guard.refused("claude-opus-5-5", 5.0, 0) == "",
+          "guard: calls are refused from the budget on, never without a budget")
+    check(guard.refused("gemini-3.1-pro-preview", 5.0, 1.0, "claude") == "" and guard.refused("claude-opus-5-5", 5.0, 1.0, "claude") != "", "guard: BUDGET_MODELS limits the refusal to the named models")
+    os.remove(led)
+    check(tally.read() == 0.0 and tally.calls == 0, "guard: a removed ledger starts the count again")
+    for _ in range(3):
+      guard.append(led, guard.entry("claude-opus-5-5", chat20))
+    stop20 = os.path.join(d20, "STOP")
+    check(guard.main(["watch", "--ledger", led, "--max-usd", "0.2", "--stop-file", stop20, "--interval", "0.01"]) == 3 and os.path.exists(stop20), "guard: watch exits 3 and leaves the stop file once the ledger passes the budget")
+    check(guard.main(["status", "--ledger", led, "--max-usd", "100"]) == 0 and guard.main(["status", "--ledger", led, "--max-usd", "0.2"]) == 3, "guard: status reports under and over")
+    a20r = engine.Agent(StubSession({}), "sys", [])
+    check(not await a20r.remedy("Error code: 400 - {'error': '" + guard.refused("claude-opus-5-5", 5.0, 1.0) + "'}"), "guard: the engine has no remedy for the guard's refusal, so the loop ends instead of repeating the call")
+
+  # 21. Opus cost and refusal guards: timeouts, failed notes, tool_choice, thinking after a refusal, MCP schemas
+  httpx = engine.httpx
+  import openai  # pylint: disable=g-import-not-at-top
+
+  s21 = engine.object_schema({"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}, {"type": "object", "properties": {"b": {"type": "integer"}}}], "oneOf": [1], "allOf": "x", "description": "d"})
+  check(not any(k in s21 for k in ("anyOf", "oneOf", "allOf")) and s21["type"] == "object" and set(s21["properties"]) == {"a", "b"} and "required" not in s21 and s21["description"] == "d",
+        f"an MCP schema with anyOf/oneOf/allOf at the top loses them and offers the variants' parameters: {s21}")
+  check(engine.object_schema({"type": "object", "properties": {"p": {"anyOf": [{"type": "string"}, {"type": "null"}]}}, "required": ["p"]}) == {"type": "object", "properties": {"p": {"anyOf": [{"type": "string"}, {"type": "null"}]}}, "required": ["p"]},
+        "a combinator inside a parameter is left alone")
+
+  def thinking_turn(i):
+    return {"role": "assistant", "content": None, "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": f"s{i}"}],
+            "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}
+
+  async def claude_run(script, max_turns=6, budget=None):
+    """Runs the loop on Claude's path with `script(agent, messages, tool_choice)` as the model."""
+    sess = PaidSession()
+    sess.final_message = "FALLBACK"
+    a = engine.Agent(sess, "sys", [{"role": "user", "content": "INSTRUCTION"}], max_turns=max_turns)
+    seen = []
+
+    async def model(messages, tool_choice, *args, **kwargs):
+      seen.append((tool_choice, messages[-1].get("content") if isinstance(messages[-1].get("content"), str) else ""))
+      return await script(a, messages, tool_choice)
+
+    a.stream = model
+    old_mark, old_waits, old_budget, old_cap = engine.CACHE_MARK, engine.RETRY_WAITS, engine.RETRY_BUDGET_SEC, engine.RETRY_CAP_SEC
+    engine.CACHE_MARK, engine.RETRY_WAITS, engine.RETRY_CAP_SEC = True, (0,) * 8, 0
+    if budget is not None:
+      engine.RETRY_BUDGET_SEC = budget
+    try:
+      text = await a.run()
+    finally:
+      engine.CACHE_MARK, engine.RETRY_WAITS, engine.RETRY_BUDGET_SEC, engine.RETRY_CAP_SEC = old_mark, old_waits, old_budget, old_cap
+    return a, sess, text, seen
+
+  def tool_reply(a, thinking=True):
+    r = engine.Reply()
+    r.finish = "tool_calls"
+    r.calls[0] = {"id": f"c{a.turn}", "name": "mcp_find", "arguments": '{"query": "x"}', "extra": {}, "function_extra": {}}
+    if thinking:
+      r.extra = {"thinking_blocks": [{"type": "thinking", "thinking": "", "signature": f"s{a.turn}"}]}
+    return r
+
+  # 21a. the wrap-up call keeps tool_choice auto for Claude, and a tool call in it is ignored
+  async def to_the_end(a, messages, tool_choice):
+    r = tool_reply(a)
+    if "Stop working now" in (messages[-1].get("content") or "") or engine.NO_TOOLS in (messages[-1].get("content") or ""):
+      r.text = "SUMMARY"
+    return r
+
+  a21, _, t21, seen21 = await claude_run(to_the_end, max_turns=3)
+  check(t21 == "SUMMARY" and seen21[-1][0] == "auto" and seen21[-1][1].endswith(engine.NO_TOOLS) and a21.messages[-1]["role"] == "user",
+        f"Claude's wrap-up call keeps tool_choice auto, is told not to call a tool, and its tool call is not run: {seen21[-1][0]}")
+  check(all(c == "auto" for c, _ in seen21), "Claude: tool_choice never changes within a task (the cached conversation is read on every call)")
+
+  # 21b. the notes call: tool_choice auto for Claude, and a failed one is not repeated on every turn
+  async def notes_run(notes_text, turns=8):
+    calls = {"notes": 0}
+
+    async def script(a, messages, tool_choice):
+      if messages[-1].get("content", "").startswith(engine.SUMMARY_PROMPT):
+        calls["notes"] += 1
+        calls["choice"], calls["tail"] = tool_choice, messages[-1]["content"]
+        r = engine.Reply()
+        r.text, r.finish = notes_text, "stop"
+        r.calls[0] = {"id": "n", "name": "bash", "arguments": "{}", "extra": {}, "function_extra": {}}
+        return r
+      r = tool_reply(a)
+      if "Stop working now" in (messages[-1].get("content") or ""):
+        r.text = "SUMMARY"
+      r.usage = usage20(400_000 + 1_000 * a.turn, 100, read=390_000)  # past COMPACT_AT_TOKENS on every turn
+      return r
+
+    sess = PaidSession()
+    a = engine.Agent(sess, "sys", [{"role": "user", "content": "INSTRUCTION"}], max_turns=turns)
+
+    async def model(messages, tool_choice, *args, **kwargs):
+      return await script(a, messages, tool_choice)
+
+    a.stream = model
+    engine.CACHE_MARK = True
+    try:
+      a.messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "INSTRUCTION"}]
+      for i in range(12):
+        a.messages += [thinking_turn(100 + i), {"role": "tool", "tool_call_id": f"c{100 + i}", "content": "x" * 50}]
+      opening, a.opening = a.messages[1:], []
+      a.opening = opening
+      await a.run()
+    finally:
+      engine.CACHE_MARK = False
+    return a, sess, calls
+
+  a21b, s21b, n21b = await notes_run("")
+  check(n21b["notes"] == 1 and a21b.compact_after >= 480_000 and a21b.turn == 8, f"a notes call that comes back empty is not repeated on the next turns: {n21b['notes']} notes call in {a21b.turn} turns, next at {a21b.compact_after} tokens")
+  check(n21b["choice"] == "auto" and n21b["tail"].endswith(engine.NO_TOOLS), "Claude's notes call keeps tool_choice auto and is told not to call a tool")
+  a21c, _, n21c = await notes_run("NOTES")
+  check(n21c["notes"] >= 1 and a21c.compact_after == 0 and any(isinstance(m.get("content"), str) and m["content"].startswith("Your notes") and "NOTES" in m["content"] for m in a21c.messages)
+        and not any(m.get("tool_call_id") == "n" for m in a21c.messages), "notes with a tool call beside the text: the text is kept, the call is not run, and compaction works as before")
+
+  # 21c. after a refused thinking block, later turns are stored without theirs
+  async def refuse_once(a, messages, tool_choice):
+    if a.turn == 3 and a.keep_thinking:
+      raise engine.StreamBadRequest("messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.")
+    r = tool_reply(a)
+    if engine.NO_TOOLS in (messages[-1].get("content") or ""):
+      r.text = "SUMMARY"
+    return r
+
+  a21d, s21d, _, _ = await claude_run(refuse_once, max_turns=5)
+  check(not a21d.keep_thinking and not any(m.get("thinking_blocks") for m in a21d.messages) and a21d.turn == 5 and sum("refused a replayed block" in l for l in s21d.logs) == 1,
+        "one refused thinking block: every block is dropped, the turns after it are stored without theirs, and the run goes on")
+  a21e, _, _, _ = await claude_run(to_the_end, max_turns=3)
+  check(sum(bool(m.get("thinking_blocks")) for m in a21e.messages) == 3, "without a refusal the thinking blocks stay on their turns")
+
+  # 21d. timeouts: two in a row halve Claude's output limit, a silent stream is a timeout, and the time they took counts
+  def timeout_error():
+    return openai.APITimeoutError(request=httpx.Request("POST", "http://x/v1/chat/completions"))
+
+  async def two_timeouts(a, messages, tool_choice):
+    two_timeouts.n += 1
+    if two_timeouts.n <= 2:
+      raise timeout_error() if two_timeouts.n == 1 else engine.StreamTimeout("the stream went silent")
+    two_timeouts.limits.append(a.output_limit())
+    if two_timeouts.n == 3:  # a thinking-only turn at the output limit
+      r = engine.Reply()
+      r.finish = "length"
+      return r
+    return await to_the_end(a, messages, tool_choice)
+
+  two_timeouts.n, two_timeouts.limits = 0, []
+  a21f, s21f, _, _ = await claude_run(two_timeouts, max_turns=3)
+  check(two_timeouts.limits[0] == 16_000 and a21f.output_ceiling == 16_000 and not a21f.raise_output and any("timed out" in l for l in s21f.logs),
+        f"two timeouts in a row halve Claude's output limit, and a thinking-only turn does not raise it again: {two_timeouts.limits[:2]}")
+
+  async def thinking_only(a, messages, tool_choice):
+    thinking_only.n += 1
+    if thinking_only.n <= 3:
+      r = engine.Reply()
+      r.finish = "length"
+      return r
+    return await to_the_end(a, messages, tool_choice)
+
+  thinking_only.n = 0
+  a21g, _, _, _ = await claude_run(thinking_only, max_turns=6)
+  check(a21g.output_ceiling == 96_000, f"thinking-only turns raise the output limit to 96k at most (128k of silent thinking outlasts the timeout): {a21g.output_ceiling}")
+
+  clock = {"t": 1000.0}
+  real_monotonic = engine.time.monotonic
+
+  async def always_timeout(a, messages, tool_choice):
+    always_timeout.n += 1
+    clock["t"] += 1700.0  # each call runs into MODEL_TIMEOUT_SEC
+    raise timeout_error()
+
+  always_timeout.n = 0
+  engine.time.monotonic = lambda: clock["t"]
+  try:
+    a21h, s21h, t21h, _ = await claude_run(always_timeout, max_turns=6, budget=3600)
+  finally:
+    engine.time.monotonic = real_monotonic
+  check(always_timeout.n == 3 and "APITimeoutError" in a21h.failure and t21h == "FALLBACK", f"a call that keeps timing out is given up after the retry budget, timeouts included: {always_timeout.n} attempts of 1700 s against 3600 s")
+
+  class SilentStream:
+    def __aiter__(self):
+      return self
+
+    async def __anext__(self):
+      raise httpx.ReadTimeout("silent")
+
+  class SilentCompletions:
+    async def create(self, **kwargs):
+      return SilentStream()
+
+  a21i = engine.Agent(StubSession({}), "sys", [])
+  real_client = engine.client
+  engine.client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=SilentCompletions()))
+  try:
+    try:
+      await a21i.stream([{"role": "user", "content": "x"}], "auto", 0)
+      got21 = None
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      got21 = exc
+  finally:
+    engine.client = real_client
+  check(isinstance(got21, engine.StreamTimeout) and engine.timed_out(got21) and engine.retryable(got21), f"a stream that goes silent after it started is a retryable timeout, not a crash of the loop: {type(got21).__name__}")
 
   print(f"\n{len(FAILS)} failures")
   return 1 if FAILS else 0

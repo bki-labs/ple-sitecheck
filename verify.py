@@ -159,6 +159,105 @@ async def write_placeholders(session: taskbridge.Session, cl: Any, report: Repor
   return written
 
 
+# ARCHIVE_SALVAGE: the packing step done by the harness when the model wrote the component files and never built the
+# archive (or built it somewhere else). Runs inside the task container; knows only the archive path and the member
+# names the brief lists. A real archive already at the path is never touched.
+_ASSEMBLE_SCRIPT = r"""
+import json, os, sys, zipfile
+spec = json.loads(sys.argv[1])
+target, members, roots = spec["path"], spec["members"], spec["roots"]
+out = {"packed": {}, "missing": [], "skipped": ""}
+if os.path.isfile(target) and os.path.getsize(target) > 0:
+    try:
+        names = zipfile.ZipFile(target).namelist()
+    except Exception:
+        names = []
+    if names and "PLACEHOLDER_README.txt" not in names:
+        out["skipped"] = "a real archive exists"
+        print(json.dumps(out)); sys.exit(0)
+home = os.path.dirname(target)
+SKIP = {"proc", "sys", "dev", "node_modules", ".git", "__pycache__", "site-packages", "dist-packages", ".venv", "venv"}
+found = {}
+def consider(key, path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    if not os.path.isfile(path) or st.st_size == 0 or os.path.abspath(path) == os.path.abspath(target):
+        return
+    rank = (os.path.dirname(os.path.abspath(path)) == os.path.abspath(home), st.st_mtime)
+    if key not in found or rank > found[key][0]:
+        found[key] = (rank, path)
+if members:
+    want = {m.lower(): m for m in members}
+    seen = 0
+    for root in roots:
+        for base, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in SKIP]
+            seen += len(files)
+            if seen > 200000:
+                break
+            for f in files:
+                if f.lower() in want:
+                    consider(want[f.lower()], os.path.join(base, f))
+    out["missing"] = [m for m in members if m not in found]
+elif os.path.isdir(home):
+    for f in sorted(os.listdir(home))[:200]:
+        if not f.startswith(".") and not f.lower().endswith(".zip"):
+            consider(f, os.path.join(home, f))
+if found and sum(os.path.getsize(p) for _, p in found.values()) <= spec["max_bytes"]:
+    os.makedirs(home, exist_ok=True)
+    tmp = target + ".assembling"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, (_, path) in sorted(found.items()):
+            zf.write(path, name)
+            out["packed"][name] = path
+    os.replace(tmp, target)
+print(json.dumps(out))
+"""
+ASSEMBLE_MAX_BYTES = 25 * 1024 * 1024
+
+
+def assemble_command(path: str, members: list[str], roots: list[str]) -> str:
+  """The shell command that packs `path` from member files found under `roots` (run inside the task container)."""
+  import json  # pylint: disable=g-import-not-at-top
+  spec = {"path": path, "members": list(members), "roots": list(roots), "max_bytes": ASSEMBLE_MAX_BYTES}
+  return f"python3 -c {_q(_ASSEMBLE_SCRIPT)} {_q(json.dumps(spec))}"
+
+
+async def assemble_archives(session: taskbridge.Session, cl: Any, report: Report) -> list[str]:
+  """Packs a missing (or placeholder) zip deliverable from the member files on disk; returns one note per archive."""
+  import json  # pylint: disable=g-import-not-at-top
+  import posixpath  # pylint: disable=g-import-not-at-top
+  notes = []
+  for d in cl.deliverables:
+    if d.kind != "zip":
+      continue
+    if not any(i.startswith(("MISSING: " + d.path, "EMPTY: " + d.path, "PLACEHOLDER: " + d.path)) for i in report.issues):
+      continue
+    roots = []
+    for r in (posixpath.dirname(d.path), getattr(cl, "base", ""), getattr(cl, "workdir", ""), "/tmp"):
+      if r and r != "/" and not any(r == q or r.startswith(q.rstrip("/") + "/") for q in roots):
+        roots.append(r)
+    try:
+      res = await session.exec(assemble_command(d.path, d.members, roots), timeout_sec=120)
+      out = json.loads((res.get("output") or "").strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError, AttributeError):
+      continue
+    packed = out.get("packed") or {}
+    if not packed:
+      continue
+    name = d.path.rsplit("/", 1)[-1]
+    note = (
+        f"{name} was packed by the harness from the files the model had written ("
+        + ", ".join(f"{m} from {posixpath.dirname(p) or '/'}" for m, p in sorted(packed.items())[:12]) + ")"
+        + (f"; still missing from it: {', '.join(out.get('missing') or [])}" if out.get("missing") else "")
+    )
+    notes.append(note)
+    await session.log("salvage: " + note)
+  return notes
+
+
 def is_placeholder(info: dict[str, Any]) -> bool:
   """Whether a parsed deliverable is one of our placeholders."""
   kind = info.get("kind")
@@ -367,6 +466,9 @@ def _check_bytes(
     for want, cols in d.sheets.items():
       if "::" in want:
         continue
+      if want == "*":
+        _check_any_sheet(label, sheets, cols, issues)
+        continue
       if want not in sheets:
         close = [s for s in sheets if s.lower().strip() == want.lower().strip()]
         issues.append(
@@ -413,6 +515,13 @@ def _check_bytes(
       issues.append(f"{label}: IFC schema is {info['schema']}; the brief likely wants IFC4")
     if info["projects"] != 1 or info["sites"] == 0:
       issues.append(f"{label}: IFC needs exactly one IfcProject and at least one IfcSite (found {info['projects']} / {info['sites']})")
+    if info["projects"] and not info.get("length_unit"):
+      issues.append(
+          f"{label}: the IfcProject states no length unit a reader can resolve (UnitsInContext must be an"
+          " IfcUnitAssignment whose Units hold an IfcSIUnit or conversion unit with UnitType LENGTHUNIT); a grader that"
+          " scales geometry by the project unit rejects the file before reading anything else. Write the model with"
+          " ifcopenshell (not as hand-typed STEP text) and read it back with ifcopenshell.open()"
+      )
     ok.append(f"{label}: IFC {info['schema']}, {info['products']} products")
     return
   if kind == "dxf":
@@ -433,6 +542,14 @@ def _check_bytes(
   if kind == "csv":
     if info["rows"] < 2:
       issues.append(f"{label}: CSV has no data rows")
+    cols = d.sheets.get("*") or []
+    header = [str(h).strip() for h in info["header"]]
+    missing = [c for c in cols if c not in header]
+    if missing:
+      issues.append(
+          f"{label}: header row lacks the columns {missing[:12]} the brief names (row 1 is {header[:12]}); a reader that"
+          " looks columns up by name finds nothing under a missing or renamed header"
+      )
     ok.append(f"{label}: CSV, {info['rows']} rows, header {info['header'][:10]}")
     return
   if kind == "py":
@@ -444,6 +561,31 @@ def _check_bytes(
     ok.append(f"{label}: text, {info['lines']} lines")
     return
   ok.append(f"{label}: {kind}, {len(data)} bytes")
+
+
+def _check_any_sheet(label: str, sheets: dict[str, Any], cols: list[str], issues: list[str]) -> None:
+  """The brief names a header row without naming the sheet: one sheet must carry it as its row 1."""
+  if not cols:
+    return
+  best, best_hit, best_header = "", -1, []
+  for name, sheet in sheets.items():
+    header = [str(h).strip() for h in sheet["header"]]
+    hit = sum(1 for c in cols if c in header)
+    if hit > best_hit:
+      best, best_hit, best_header = name, hit, header
+  if best_hit == len(cols):
+    if sheets[best]["rows"] < 2:
+      issues.append(f"{label} sheet `{best}`: has no data rows under the header")
+    return
+  if best_hit <= 0:
+    issues.append(
+        f"{label}: no sheet has the header row the brief asks for ({cols[:12]}) as its first row (row 1 of sheet"
+        f" `{best}` is {best_header[:10]}); a reader that looks columns up by name reads zero rows from this workbook."
+        " Write the header as row 1, spelled exactly, with the data under it"
+    )
+    return
+  missing = [c for c in cols if c not in best_header]
+  issues.append(f"{label} sheet `{best}`: header lacks columns {missing[:12]} (header row 1 is {best_header[:16]})")
 
 
 def _member_spec(zipd: Any, name: str) -> Any:
@@ -489,11 +631,34 @@ _DATE_RE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}")
 _PATTERN_RE = re.compile(r"\d+[/x]\d+([/x]\d+)?")  # 36/7, 2x4, 12x12x1
 _CLASS_RE = re.compile(r"[A-Za-z]{2,12} ?[A-Z0-9]")  # Type B, Grade 5, Class C
 _STOP = {"n/a", "na", "none", "tbd", "tbc", "yes", "no", "ok", "pass", "fail", "true", "false", "null", "nan", "n.a.", "see", "ref", "ref.", "-", "--"}
-_FREE_TEXT_COLS = ("id", "name", "description", "notes", "note", "comment", "comments", "remark", "remarks", "title")
+_FREE_TEXT_COLS = (
+    "id", "name", "description", "notes", "note", "comment", "comments", "remark", "remarks", "title",
+    "unit", "units", "equation", "formula", "expression",
+)
+# unit strings are not designations: USD/sf, in^2, kips/ft, kN/m2
+_UNIT_WORDS = frozenset(
+    "m mm cm km ft in yd mi sf sy cy lf ea n kn mn lb lbs lbf kip kips ton tons t kg g pa kpa mpa gpa psi psf ksi ksf pcf plf klf"
+    " usd eur gbp pln s sec min h hr hrs day w kw mw va kva mva v kv a ka ohm hz c f k deg rad l gal cfm gpm btu lm lx j kj"
+    " kwh mph fps".split()
+)
+_UNIT_PART_RE = re.compile(r"([A-Za-z$%°µ]{1,6})(\^?-?\d)?")
+
+
+def unit_expression(value: str) -> bool:
+  """Unit tokens joined by / * ^ (with exponents), every one a known unit: `USD/sf`, `in^2`, `kips/ft`."""
+  v = value.strip().replace("·", "*").replace("×", "*")
+  if not re.search(r"[/*^]", v) and not re.fullmatch(r"[A-Za-z]{1,4}\d", v):
+    return False
+  parts = [p for p in re.split(r"[/*]", v)]
+  for p in parts:
+    m = _UNIT_PART_RE.fullmatch(p.strip())
+    if not m or m.group(1).lower() not in _UNIT_WORDS:
+      return False
+  return True
 
 
 def _squash(s: str) -> str:
-  return re.sub(r"[\s_\-./+]", "", s.lower())
+  return re.sub(r"[\s_\-./+]", "", s.lower().replace("×", "x"))
 
 
 def designation_like(value: str) -> bool:
@@ -505,6 +670,8 @@ def designation_like(value: str) -> bool:
     return False
   if _SIMPLE_ID_RE.fullmatch(v):
     return False  # Z1, S01, P-12, W02: row keys and scenario ids, not designations
+  if unit_expression(v):
+    return False
   if _PATTERN_RE.fullmatch(v) or _CLASS_RE.fullmatch(v):
     return True
   if " " in v or not re.search(r"[A-Za-z]", v):
@@ -713,7 +880,12 @@ def as_number(value: Any) -> float | None:
   try:
     return float(s)
   except ValueError:
-    return None
+    pass
+  # trade and nominal sizes are written as fractions: 1/2, 1-1/4, 2 1/2
+  m = re.fullmatch(r"(?:(\d+)[ -])?(\d+)/(\d+)", s)
+  if m and int(m.group(3)):
+    return int(m.group(1) or 0) + int(m.group(2)) / int(m.group(3))
+  return None
 
 
 def table_rows(kind: str, data: bytes, limit: int = 5000) -> list[tuple[str, list[list[Any]]]]:
@@ -735,6 +907,28 @@ def table_rows(kind: str, data: bytes, limit: int = 5000) -> list[tuple[str, lis
     rows = [r for r in list(csv.reader(io.StringIO(data.decode("utf-8", "replace"))))[:limit] if any(c.strip() for c in r)]
     out.append(("", rows))
   return out
+
+
+_KEY_HEADER_RE = re.compile(r"(^|[\s_\-.#])(id|key|tag|mark|no|number|code|ref|label)\.?$")
+
+
+def _key_header(header: str) -> bool:
+  """The first column's header names a row key (`zone_id`, `Mark`, `Ref.`), so repeats in it are suspect."""
+  return bool(_KEY_HEADER_RE.search(header.strip().lower()))
+
+
+def _long_format(body: list[list[Any]]) -> bool:
+  """One row per key x scenario: another column with few distinct values makes every (key, value) pair unique."""
+  keys = [str(r[0]).strip() if r and r[0] is not None else "" for r in body]
+  width = max((len(r) for r in body), default=0)
+  for j in range(1, width):
+    vals = [str(r[j]).strip() if j < len(r) and r[j] is not None else "" for r in body]
+    distinct = set(vals)
+    if "" in distinct or not 2 <= len(distinct) <= max(2, len(body) // 2):
+      continue
+    if len(set(zip(keys, vals))) == len(body):
+      return True
+  return False
 
 
 def _is_key_value(header: list[str], rows: list[list[Any]]) -> bool:
@@ -771,7 +965,7 @@ def value_issues(report: Report, limit: int = 10) -> list[str]:
         if bad and len(bad) * 4 >= len(vals):
           found.append(f"{VALUES}: {name}: column `{header[j]}` names a unit but holds text in {len(bad)} of {len(vals)} cells (e.g. {bad[:3]}); write one number per cell in that unit")
     keys = [str(cell(r, 0)).strip() for r in body if filled(cell(r, 0))]
-    if len(keys) >= 3 and sum(_looks_like_id(k) for k in keys) * 2 >= len(keys):
+    if len(keys) >= 3 and _key_header(header[0] if header else "") and sum(_looks_like_id(k) for k in keys) * 2 >= len(keys) and not _long_format(body):
       seen, dup = set(), []
       for k in keys:
         if k in seen and k not in dup:

@@ -1,0 +1,185 @@
+OpenProject Work Package Record
+================================
+
+Project: DER Program Backlog Review (ID 3, identifier: der-backlog-review)
+Work Package ID: 47
+Subject: Corwyn Office Complex PV (PXA-2023-0629) — PTO determination
+Type: Task
+Status: New
+Priority: Normal
+Assignee: S. Rennick (Commissioning, DER Program Office)
+Author: OpenProject Admin
+Start Date: 2025-07-14
+Due Date: 2025-08-04
+Done Ratio: 0%
+Created: 2026-12-09T22:30:07
+
+================================================================
+DETERMINATION (record as of 07/14/2025)
+================================================================
+
+Site: Corwyn Office Complex PV (PXA-2023-0629)
+Customer: Corwyn Realty Partners
+Feeder: ALN-072
+Capacity: 700 kW ac (5 × Vexlar VX-140C, 140 kW ac each = 700 kW ac)
+PTO requested: 08/04/2025 (Corwyn Realty Partners letter, 07/10/2025)
+
+DETERMINATION: From the DER Program Office's review of the in-scope record,
+nothing stands in the way of issuing Permission to Operate on 08/04/2025.
+All in-scope PTO conditions under ISA Article 6.2 are satisfied:
+
+- ISA executed 09/12/2024 — ISA-Corwyn-Office-Complex, Art. 6.2; Tariff §12.6
+- Revenue meter RM-0629 set and tested 07/08/2025 — ISA Art. 7.1
+- Inverters (5 × Vexlar VX-140C, firmware 4.2) on CEL-2025-Q2, Inverters tab,
+  row 18 — ENG-PRC-014 §4.1
+- Vexlar certificate of conformance VX-CC-25-0522 on file (UL 1741-SB;
+  IEEE 1547-2018 Category III) — ENG-PRC-014 §4.3
+- Witness test required (SWBD-PV breakers are protective devices not carried
+  on CEL-2025-Q2); held 07/08/2025 under DO-2025-0677; record WT-0629-01
+  signed by witness engineer (M. Halbrook, P.E.); all test points passed —
+  ENG-PRC-014 §3, §4.1, §4.2, §4.3; ISA Art. 6.2(c)
+- AHJ final approval 07/02/2025 (Wrenford permit WEP-25-0317, Certificate of
+  Final Approval) — ISA Art. 6.2(d)
+
+No hold, payment default, or open condition appears on any register reviewed:
+SOC PTO-Hold Log (DER-EQP-SOC-PTOH), Abnormality Hold List, Standards Conflict
+Hold List (SCR-HL-004), On-Hold Queue Report (07/14/2025), Construction WO
+Payment Ledger, Completed Sites Awaiting Equipment (DER-EQP-COMPL),
+Existing-DER Register.
+
+================================================================
+ITEMS TO BE SETTLED BEFORE PTO
+================================================================
+
+From the in-scope record: NONE. All in-scope conditions are satisfied as of
+07/14/2025. No further action is required of any party on the in-scope items.
+
+Matters under separate review (not addressed in this determination):
+
+1. RTU and POI recloser installation, configuration and commissioning tests
+   — SCADA/EMS Engineering (Marcus Deele) and Distribution Protection
+   Engineering. Includes RTU end-to-end point-to-point test (TCS-02 §3.6),
+   RTU points valid at SCADA (TCS-02 §6), POI recloser site acceptance items
+   1–7 (DPS-07 §6.2), and SOC confirmation of live telemetry (TCS-02 §5).
+   All show complete on the commissioning checklist but are outside this
+   determination.
+
+2. POI recloser settings and protection coordination study — Distribution
+   Protection Engineering (N. Achterberg, P.E.). Includes DER-side protection
+   review (DPS-07 §4.3). Settings issued 06/18/2025; kept outside these
+   records.
+
+3. Site queue position — Meera Vellanki, Manager, Interconnection Studies,
+   under the weekly queue reports. Corwyn is in 'commissioning' status on the
+   Active Queue Report (07/14/2025); not on the On-Hold Queue Report.
+
+4. System impact study and its conditions — Ivo Grantham, DER Planning Group.
+   Study records kept outside these records. ISA executed 09/12/2024; Corwyn
+   not on the SIS Backlog Status (07/14/2025).
+
+Nothing else is under separate review.
+
+================================================================
+CORWYN REALTY PARTNERS — ITEMS TO SETTLE
+================================================================
+
+None. From the in-scope record, nothing further is required of Corwyn Realty
+Partners. The written PTO request (07/10/2025) is on file; the witness test
+was held and passed (07/08/2025); the AHJ final approval is in hand
+(07/02/2025); and the inverter and certificate of conformance are verified.
+No hold, payment default, or open condition affects the site.
+
+================================================================
+ASSUMPTIONS AND LIMITATIONS
+================================================================
+
+- Record date: The determination is made from the record as it stands at
+  07/14/2025. Documents dated after 07/14/2025 are not reflected. CEL-2025-Q2
+  (published 04/30/2025) is the current edition; CEL-2025-Q3 is planned for
+  07/31/2025 and is not yet in effect.
+
+- Scope of review: This Office reviewed the in-scope PTO conditions under
+  ISA Article 6.2 and the supporting commissioning items on CX-CW-01 Rev 2.
+  Four matters are under separate review by other groups and are not
+  addressed; this determination does not cover them and does not assume
+  their outcome.
+
+- Witness test in lieu of waiver: The SWBD-PV breakers (five 225 A inverter
+  breakers and the 1,200 A main breaker) are protective devices not carried
+  on CEL-2025-Q2, making the facility ineligible for a witness-test waiver
+  under ENG-PRC-014 §3. The on-site witness test is the prescribed
+  alternative and was held and passed (WT-0629-01, 07/08/2025). The unlisted
+  breakers do not block PTO; they require the witness test, which is
+  complete.
+
+- Capacity verification: The 700 kW ac facility capacity is the sum of
+  five Vexlar VX-140C inverters at 140 kW ac each (140 × 5 = 700 kW ac),
+  consistent with the ISA, the equipment schedule, the commissioning
+  checklist, and the AHJ permit scope. No controlled-capacity recognition
+  under DIS-01 §3.6 is asserted or required.
+
+- No construction-payment default: The Construction WO Payment Ledger
+  (as of 07/14/2025) shows no open balance or non-payment entry for
+  PXA-2023-0629. Tariff §12.5 is not implicated.
+
+- No aggregation or existing-DER issue: The Existing-DER Register (as of
+  07/14/2025) shows no existing DER at the Corwyn premises or elsewhere on
+  Feeder ALN-072. No aggregation question arises under DIS-01 §3.4.
+
+- Limitation: This determination is the DER Program Office reviewing
+  engineer's determination on the in-scope record. It does not constitute
+  the Company's written Permission to Operate, which is issued by the System
+  Operations Center. It does not address the four matters under separate
+  review. PTO is subject to any condition arising from those reviews that
+  the responsible groups communicate to the SOC under separate cover
+  before 08/04/2025.
+
+================================================================
+BASIS — GOVERNING DOCUMENTS AND CLAUSES
+================================================================
+
+- ISA-Corwyn-Office-Complex (executed 09/12/2024): Art. 6.2 (PTO
+  conditions), Art. 7.1 (revenue metering)
+- Tariff §12: §12.5 (construction-payment default — not implicated),
+  §12.6 (ISA and PTO required for interconnection service)
+- DIS-01 Rev 4 (effective 03/01/2024): §3 (classification, aggregation),
+  §6 (monitoring and control)
+- DPS-07 Rev 2 (effective 09/15/2023): protection requirements
+- TCS-02 (effective 06/01/2021): §5 (live telemetry condition for PTO),
+  §3.6, §6 (RTU commissioning and SCADA points — separate review)
+- ENG-PRC-014 Rev 3 (effective 04/30/2025): §3 (waiver eligibility rule),
+  §4.1 (CEL lookup), §4.2 (witness test), §4.3 (documentation)
+- CEL-2025-Q2 (published 04/30/2025): Inverters tab, row 18 (Vexlar
+  VX-140C, 140 kW, UL 1741-SB, effective 09/16/2024). Supersedes
+  CEL-2024-Q4 (published 10/31/2024); VX-140C was carried forward.
+- Commissioning Checklist CX-CW-01 Rev 2 (07/14/2025): all in-scope items
+  complete
+- Witness Test Record WT-0629-01 (07/08/2025): all test points passed;
+  signed by M. Halbrook P.E. (witness engineer), S. Rennick (coordinator),
+  K. Osei (commissioning agent)
+- Vexlar VX-CC-25-0522 (issued 05/22/2025): UL 1741-SB, IEEE 1547-2018
+  Category III
+- Wrenford permit WEP-25-0317: Final Approval 07/02/2025, signed by
+  Dolores Achebe, Chief Electrical Inspector
+- SOC PTO-Hold Log DER-EQP-SOC-PTOH (07/14/2025): Corwyn not listed
+- Abnormality Hold List (07/14/2025): Corwyn not listed
+- Standards Conflict Hold List SCR-HL-004 (07/14/2025): Corwyn not listed
+- Active/On-Hold Queue Reports (07/14/2025): Corwyn in 'commissioning'
+  status, not on hold
+- Construction WO Payment Ledger (07/14/2025): no open balance for
+  PXA-2023-0629
+- Completed Sites Awaiting Equipment DER-EQP-COMPL (07/14/2025): Corwyn
+  not listed
+- Existing-DER Register Extract (07/14/2025): no existing DER at Corwyn
+  or on Feeder ALN-072
+
+Documents set aside (under separate review, not for this determination):
+- RTU and POI recloser installation/configuration/commissioning test records
+  (SCADA/EMS Engineering, Distribution Protection Engineering)
+- POI recloser settings sheet and protection coordination study
+  (Distribution Protection Engineering — kept outside these records)
+- Weekly queue reports (Meera Vellanki, Interconnection Studies)
+- System impact study and conditions (Ivo Grantham, DER Planning Group —
+  kept outside these records)
+
+Companion deliverable: Corwyn_PTO_Memo.docx (DER Program Office, 07/14/2025)

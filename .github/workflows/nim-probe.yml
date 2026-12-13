@@ -1,0 +1,40 @@
+# Probe NVIDIA's free hosted endpoints (build.nvidia.com) as a dev model / judge for PLE. Manual trigger only.
+name: nim-probe
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "comma-separated model ids to test (empty = only list)"
+        default: "deepseek-ai/deepseek-v4.1-flash,nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,google/gemma-4-26b-a4b-it"
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          KEY: ${{ secrets.NVIDIA_TOKEN }}
+          MODELS: ${{ inputs.models }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          B = "https://integrate.api.nvidia.com/v1"
+          H = {"Authorization": "Bearer " + os.environ["KEY"].strip(), "Content-Type": "application/json"}
+          def call(path, body=None):
+              r = urllib.request.Request(B + path, data=None if body is None else json.dumps(body).encode(), headers=H)
+              with urllib.request.urlopen(r, timeout=180) as f:
+                  return json.loads(f.read()), dict(f.headers)
+          ids = sorted(m["id"] for m in call("/models")[0]["data"])
+          print(len(ids), "models"); print("\n".join(i for i in ids if any(k in i.lower() for k in ("gemma", "nemotron", "deepseek", "qwen", "gpt-oss", "llama-4", "kimi", "glm"))))
+          tool = {"type": "function", "function": {"name": "calc", "description": "evaluate an arithmetic expression",
+                  "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"]}}}
+          for m in [x.strip() for x in os.environ["MODELS"].split(",") if x.strip()]:
+              t = time.time()
+              try:
+                  d, h = call("/chat/completions", {"model": m, "max_tokens": 2000, "tools": [tool], "messages": [
+                      {"role": "user", "content": "A beam carries 12.5 kN/m over 7.2 m. Use the calc tool to get the midspan moment wL^2/8."}]})
+                  c = d["choices"][0]; tc = c["message"].get("tool_calls")
+                  print(f"OK  {m}: {time.time()-t:.1f}s finish={c['finish_reason']} tool_call={json.dumps(tc)[:160] if tc else None} usage={d.get('usage')}")
+                  print("    limits:", {k: v for k, v in h.items() if "ratelimit" in k.lower()})
+              except Exception as e:
+                  body = getattr(e, "read", lambda: b"")()[:300]
+                  print(f"ERR {m}: {time.time()-t:.1f}s {e} {body}")
+          PY

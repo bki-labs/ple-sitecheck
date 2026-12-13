@@ -1,87 +1,115 @@
-# ple-sitecheck: a site engineer's checklist around a plain tool-calling loop
+# ple-sitecheck: the engineering lost the points; checking like the grader won some back
 
-Commit: `[40-char SHA from git rev-parse HEAD]` - Repository: `[GitHub URL]` - Model: `google-cloud/gemini-3.8-flash` (second model: `google-cloud/gemma-4-26b`) - Local judge: `[JUDGE_MODEL used for the committed artifacts]`
+- Repo: https://github.com/bki-labs/ple-sitecheck
+- Commit: <public SHA> (harness h7e, the version that produced run R1 and the committed `artifacts/`)
+- model_api: google-cloud/glm-5.2 (agent and local judge, through the competition model proxy)
+- Dev score (29 tasks, one attempt each, run R1): **0.239** | $3.55 per task | median 44 min per task
 
-> Draft skeleton. `[...]` marks a number or figure that comes from a measured run. No task content, answers or dev-task specifics appear here; dev tasks are named only by their public task IDs. Keep under 2,000 words.
+**Headline.** On the first full run (R1) the harness scored 0.239 on 29 dev tasks for $102.82. Of the 22.1 points it lost, 20.1 (91%) were lost in the engineering content: rubric items missed, a hard constraint broken, clashing pipes. Only 2.0 points (9%) were lost by the loop or the tooling: one deliverable never written, one model file the grader could not read. The post-R1 fixes that paid were checks that read the deliverable the way the grader does. They took two tasks from 0 to 1.00 and 0 to 0.51.
 
-## Headline
+On site, a *hold point* is a stage where work stops until it has been inspected. ple-sitecheck puts three around the kit's `custom-openai` loop.
 
-On the 29 public dev tasks, ple-sitecheck scores `[A0 score]` with Gemini 3.8 Flash at `[$/task]`, against `[baseline score]` at `[$ baseline]` for the kit's plain loop on the same model `[cite leaderboard point]`. `[X]` of the `[Y]` points gained came from two token-free layers, a deliverable checklist with post-run verification and a file triage that parses drawings and workbooks before the first model turn, not from a stronger model. The headline failure we fixed: the model stopping with a plan or a partial file, which the plain loop accepted as the answer.
+![Figure 1](fig1_architecture.png)
 
-## Why a checklist, and who wrote it
+*Figure 1: architecture. Stages 1, 2 and 4 run on CPU and use no tokens.*
 
-I build data and AI systems: about seven years in big data and AI engineering, after postgraduate studies in Big Data and AI. I came to it from civil engineering (MSc), where I started on site supervising structural works, and this harness is where the two meet. On site, a checking engineer does not start by computing: they collect the documents, decide which revision governs, write the deliverable early, open it again and check it before signing. The failures in the public `pi-opus` trajectories (deliverable never written or at the wrong path, workbook without the asked sheet, a plan presented as a result, numbers that trace to nothing) are the mistakes a new graduate makes, and the office fixes them with procedure, not talent. ple-sitecheck is that procedure, written as code around the kit's `custom-openai` sample so any sponsored model drops in through one line of `submission.yaml`.
+**How it works (harness h7e, this commit).** (1) *Triage*: spreadsheets, PDFs, DXF drawings and IFC models are parsed outside the model. (2) *Checklist*: deliverable paths, sheets and columns from the brief. (3) *Work loop*: the kit's tools, a stall nudge and archive salvage. (4) *Verify and repair*: when the model says "done", every deliverable is opened and checked (exists, parses, has the asked shape); findings go back for bounded repair rounds. (5) *Review*: one prompted check of the governing numbers. (6) At 160 turns: up to two 40-turn extensions.
 
-## Architecture (Figure 1)
+**Post-R1 changes, being evaluated in a full re-run (not in this commit).** Verify validates IFC files against the schema and its rules and, when the brief asks for a clash-free model, checks for overlapping solids; a script deliverable is run again; a `toolbox_py` tool runs model-written Python; a self-check gate refuses the finish while a hard constraint the model measured is unmet (3 rounds at most). Their effect so far is measured on 10 re-run tasks only (section 1).
 
-![Figure 1: architecture](fig1_architecture.png)
+![Figure 2](fig2_score_cost.png)
 
-Six stages per task; three cost CPU, not tokens:
+*Figure 2: left, the 29 R1 tasks, score against agent cost. Right, the 10 tasks re-run on later harness versions, R1 (hollow) to last re-run (filled).*
 
-1. **Triage** (no tokens): one `find`, one tooling probe, then the interesting files are read over the protocol and parsed in the serve container (openpyxl, python-docx, PyMuPDF, ifcopenshell, ezdxf). The model gets sheet names and headers, PDF outlines and first-page text, DXF layers and text entities, IFC entity counts, in about `[N]`k tokens instead of discovering them over twenty tool calls.
-2. **Checklist**: deliverable paths, zip members, sheet/column names and layers parsed from the brief by regex (`[27/33]` file deliverables on the dev set), refined by one cheap model call.
-3. **Work loop**: the kit's streaming loop with a stable prefix (system, brief, inventory, checklist) so prefix caching hits every turn; nudges at a fixed turn to have a first complete version on disk and under 25 minutes left to wrap up.
-4. **Verify and repair** (no tokens): when the model answers without a tool call, every deliverable is opened and checked: exists, non-empty, parses, has the named sheets/columns/layers, no formula cells without cached values (a grader reading with `data_only=True` sees `None`), no template placeholders. Problems go back as a to-do list for bounded repair rounds; a tool-free "plan" while files are missing is not accepted as a finish.
-5. **Review round**: one prompted self-check: re-derive the three to five governing numbers, units, the clause each came from, and state the basis inside the deliverable.
-6. **Final message**: the model's structured summary plus the harness's list of files it opened and parsed; a fallback text is always set.
+## 1. Insight & Failure Analysis
 
-Two safety nets sit outside the stages: rate limits and outages are waited out within the task's time budget (a failed call costs nothing; an unfinished task scores 0), and if the loop still ends without a file, an honest placeholder saying "not produced" is written at the missing path and flagged in the final message, so a failed task leaves a traceable record rather than silence.
+**Why small faults cost so much.** Script-graded design tasks gate most of the score on *every* hard constraint holding. One clash caps a task well below full marks.
 
-## 1. Insight and failure analysis
+**Where R1 lost its points** (one category per task, assigned by rule from the grader output):
 
-**Real failures.** `[Table: 6-10 dev-task failures observed in our runs, one line each, by type: misread callout / wrong clause or superseded revision / unit or magnitude error / stopped early / wrong path or format / tooling detour. Each row: task ID, what happened, which layer caught it (or did not).]`
+| Category | Tasks | Points lost | Share |
+|:-|:-:|:-:|:-:|
+| Rubric items missed (judge-graded memos, reviews) | 13 | 8.6 | 39% |
+| Hard constraint missed (`hard_pass_rate` = 0) | 7 | 5.6 | 25% |
+| Checks partial | 5 | 3.8 | 17% |
+| Hard gate: clashes (26,102 and 52,262 clashing pairs) | 2 | 2.0 | 9% |
+| File rejected by the grader (IFC extraction failed) | 1 | 1.0 | 5% |
+| Deliverable never written | 1 | 1.0 | 5% |
 
-Three failures were ours, not the model's, and each turned a score of 0 into `[score]`:
+![Figure 3](fig3_failures.png)
 
-- *Plan accepted as done.* Gemma 4 26B answered twice with a plan and `<thought>` blocks and no tool call; the loop took the second as the final answer. Fix: a tool-free answer while required files are missing gets a bounded "carry it out with your tools" nudge, and verification runs before any `done`. `[A/B on the affected tasks]`
-- *Raw bytes to the model.* `read_file` returned PDF bytes; the model spent `[N]` turns on it. Fix: documents come back as extracted text, pages and TSV rows.
-- *Rate limit ended the run.* On a per-minute token quota, every call got HTTP 429, the retry schedule ran out after five attempts, and the harness sent `done` with no files. Fix: back off for as long as the task has time, honour `Retry-After`, and trim the opening context to a token budget (`[13.5k -> N]`k tokens by capping the inventory, not by dropping file types).
+*Figure 3: R1 points lost by discipline and failure category; numbers in bars are tasks.*
 
-**Controlled ablations** (subset S6, six tasks covering every deliverable type and grader; then the full set):
+The loop guards from earlier rounds did their job, so loop losses were small. In R1, verify found open issues on the first check in 6 tasks and 5 were cleared before the finish. The stall nudge fired on 3 tasks and context compaction on 13. The one loop failure is instructive. On `engineers-estimate-check` the model spent 131 minutes and 1.06 M output tokens but never wrote the memo. The harness wrote a placeholder; the judge gave 0.
 
-| Config | What changes | Dev score | $/task | Delta |
-|---|---|---|---|---|
-| A0 full harness | - | `[ ]` | `[ ]` | - |
-| A1 no verify loop, no review | `ENG_REVIEW=0 MAX_REPAIRS=0` | `[ ]` | `[ ]` | `[ ]` |
-| A2 no triage, no checklist call | `TRIAGE=0 CHECKLIST_LLM=0` | `[ ]` | `[ ]` | `[ ]` |
-| A3 medium reasoning | `REASONING_EFFORT=medium` | `[ ]` | `[ ]` | `[ ]` |
+**Post-R1 fixes, before and after** (GLM-5.2, one attempt per cell; agent cost per task; harness versions after h7e, not in this commit):
 
-**Ideas that failed.** `[e.g. a separate planner/worker/verifier conversation (plan-verify sample) re-read the brief three times for no gain; summarising library/standards folders in full cost tokens and was never cited; ...: fill from runs]`
+| Task | R1 | Re-runs (harness) | Cost R1 -> last | What changed |
+|:-|:-:|:-|:-:|:-|
+| data-center-site-model | 0 | 0 (h_r4), **1.00** (h_r5a) | $7.14 -> $3.48 | IFC schema (EXPRESS) check at verify, self-check of the brief's constraints |
+| data-hall-mep-routing | 0 | 0 (h_r4), 0 (h_r5a), **0.51** (h_r5) | $4.26 -> $5.70 | clash check at verify |
+| landscape-sheet-revision | 0.69 | 0.75 (h_r4), **0.92** (h_r5) | $0.61 -> $0.77 | none targeted; inside the spread |
+| fire-test-validation-memo | 0.74 | 0.45 (h_r4), 0.74 (h_r5) | $0.98 -> $0.79 | none |
+| emergency-spillway-check | 0.62 | 0.27 (h_r4), 0.38 (h_r5) | $1.34 -> $1.00 | none; a loss |
+| data-hall-mep-routing-offset | 0 | 0 (h_r5), 0 (h_r6) | $4.92 -> $6.55 | script re-run at verify; still 74 clashes |
+| 4 weakest rubric/check tasks | 0.27 total | 0.43 total (h_r5) | $12.22 -> $10.66 | none targeted |
 
-## 2. Engineering reasoning: one task against a licensed engineer's workflow
+The MEP routing task shows the mechanism. R1 delivered a model with 26,102 clashing pairs and unserved rows; the harness had no clash check and passed it. h_r4 added schema validation; the model then wrote a file that broke an IFC rule (`ERR_VALIDATE`). h_r5a fixed the schema but still had 250 clashes. h_r5 measures overlaps above 2 mm at verify. It reported 2 open issues at turn 152; by turn 208 the model had 0 clashes, all rows connected and a score of 0.51.
 
-`[Pick one dev task, described at the level of its public task page (ple-bench.com/tasks), no quoted brief text, no answer values.]`
+The offset variant shows the limits. With h_r5 the script was edited after its last run and failed at grading with a `NameError` (score 0, verify ended with 2 open issues). h_r6 re-runs the script at verify. The script then ran, but the grader found 74 clashes that our check reported as 0. We have not isolated why.
 
-What a checking engineer does, in order: (a) collect the governing documents and decide which revision governs; (b) find the load path or the design basis, with the clause that fixes each input; (c) compute in a traceable sheet, units carried; (d) check magnitudes against experience and the project's own stated values; (e) write the deliverable in the asked format and state the basis; (f) open it again before signing.
+**Single attempts are noisy.** `fire-test-validation-memo` scored 0.74, 0.45, 0.74 and 0.73 across four runs with no relevant change. `emergency-spillway-check` fell from 0.62 to 0.27 and 0.38. A difference under about 0.3 on one rubric task counts as zero. Only the two jumps from 0 (a gate passed, a file accepted) are clear effects.
 
-Where the agent's trajectory held up: `[steps]`. Where it took shortcuts: `[e.g. read the sheet title, not the callouts; took a value from a superseded revision until the review round asked for the clause; computed by prose instead of code until nudged]`. Which skill separated pass from fail: `[reading DXF text entities / checking a code table / running the solver / writing cached values]`. `[One short excerpt of the trajectory, paraphrased, plus the grader's finding.]`
+**The judge is part of the system.** The GLM judge returned no grade (`RewardFileNotFoundError`) on 10 grading attempts across 4 trials. One trial was never graded after 4 tries. Regrades that did return agreed: 0.740 twice.
 
-## 3. Cross-model generalisability
+**Ideas that failed.** (1) A cost governor (fewer turns, earlier compaction, no extension without findings) cut agent cost on 4 tasks from $15.07 to $11.13 (-26%). The score sum fell from 0.67 to 0.43, mostly because `foundation-strategy` dropped from 0.29 to 0. Reverted. (2) A one-shot text draft instead of a placeholder for a missing memo: reverted before a scored run. (3) The task's own verifier client (the grader's checker, a metered call budget) is now required before the finish. In our local runs the call raised an error in R1 and in the fixed run alike, so the site-model gain came from the schema check and self-check, not from oracle feedback.
 
-| Model | Dev score | $/task | Turns/task | Notes |
-|---|---|---|---|---|
-| gemini-3.8-flash (submitted) | `[ ]` | `[ ]` | `[ ]` | |
-| gemma-4-26b | `[ ]` | `[ ]` | `[ ]` | `COMPACT_AT_TOKENS=90000`, thought tags stripped |
-| gemini-4-argon `[if budget]` | `[ ]` | `[ ]` | `[ ]` | |
+## 2. Engineering Reasoning
 
-Changes that helped every model: `[checklist + verify; extracted-text reads; continue nudge]`. Changes that helped one model only: `[e.g. thought-tag stripping and the plan nudge mattered for Gemma; the review round paid off only on Flash]`. How model choice shifts accuracy and cost: `[two sentences with numbers]`.
+Walk-through: `data-hall-mep-routing`. From the drawing sheets, rebuild a data hall and route cable tray, busway and chilled-water pipe as a clash-free IFC4 model written by a script.
 
-## 4. Efficiency and scaling (Figure 2)
+| Step | Practising engineer | Agent, R1 | With the harness (h_r5) |
+|:-|:-|:-|:-|
+| a. Which documents govern | sheets, then the brief's clearances | read sheets and wrote a script | same |
+| b. Geometry basis | racks, containment, levels from the drawings | several rows unserved, cooling units unreached | all rows and consumers connected |
+| c. Coordinate services | stacked zones, one service per level | 26,102 clashing pairs | 2 issues flagged at turn 152 |
+| d. Check before issue | clash detection run on the model | trusted its own summary | 0 clashes at turn 208 |
+| e. Cost of the route | shortest that clears | below the brief's lower bound: rows missing | above the bound |
+| f. Before signing | a model the checker can open | opened | schema-valid |
 
-![Figure 2: score vs cost](fig2_score_vs_cost.png)
+**Where reasoning held.** Given measured findings (which pairs overlap, by how much), the model moved services and re-ran its own script. It reached zero clashes in 56 turns without breaking connectivity.
 
-`[Plot: dev score against $/task (and tokens/task) for A0-A3, both models, and the kit leaderboard points for the sample harnesses. Mark the plateau: score vs MAX_TURNS at 40/80/160 on S6; estimate the remaining headroom from the failure breakdown: which failure types more compute would not fix.]`
+**Where it took shortcuts.** *Its own summary instead of a measurement*: in R1 the model reported success on a model with 26,102 clashes. *The catalogue skipped*: on `roof-deck-design` the issues register was good (94 rows filed, 2 wrong, 98% precision), but every hard check failed because the deck it chose is not in the catalogue. It cannot be ordered, so the score was 0.14. *Edits after the last check*: the offset script failed on a function renamed after its last run. On one of my projects I noticed that the reinforcement and prestressing drawings in use were not the current revision. Catching it before the work went ahead saved a week of work and the cost of the materials. The edited-but-unrun script is the same fault.
 
-Where the money goes: `[% of tokens in the cached prefix, in tool outputs, in review rounds]`. Verification and triage cost CPU only; the review round costs `[N]`% of tokens and buys `[delta]`.
+**What separated passes from failures** (R1, pass = 0.5 or more):
 
-## 5. Failure breakdown on the 29 dev tasks (Figure 3)
+| Grading | Tasks | Passed | Mean | Turns | $/task |
+|:-|:-:|:-:|:-:|:-:|:-:|
+| Rubric (LLM judge) | 14 | 3 | 0.314 | 41 | 1.61 |
+| Checks (script) | 12 | 0 | 0.159 | 184 | 5.29 |
+| Checks + judge | 3 | 0 | 0.212 | 188 | 5.57 |
 
-![Figure 3: failure breakdown](fig3_failure_breakdown.png)
+By discipline: civil 0.309 (9 tasks), mechanical 0.246 (7), electrical 0.188 (9), structural 0.187 (4, $5.68 per task). Script-graded design tasks cost 3.3 times more and scored half as much. The calculation itself rarely crashed. What failed was the input (a selection the catalogue does not hold) or the last step (a model not measured against the gate). So the harness spends on stages 4 and 5 and adds no solver. It cannot supply a plausibility check on magnitudes.
 
-`[Stacked bar per discipline or per grader type: full credit / partial / zero, with the zero and partial cases classified: misread document, wrong clause, unit or magnitude, stopped early, wrong path or format, harness or endpoint failure. Count what the verify layer caught before grading vs what reached the grader.]`
+## 3. Cross-Model Generalizability
 
-## Reproduction and disclosure
+**TODO: gpt-oss comparison pending (15-17.12).** A `google-cloud/gpt-oss-120b` run on the same tasks will be reported here, with the harness version it used.
 
-`tests/run_smoke.sh` runs the harness end to end against a scripted mock model (no key, no Docker): normal, planner, cancel, budget, rate-limit, dead-endpoint and retry-budget scenarios. Dev artifacts were produced by `uv run python eval/run.py` with `[judge]` as the local judge `[state if not Claude Opus 5.5]`; the organisers re-score with the official judge. The harness carries no task-specific content: the checklist is regex over generic brief phrasing, the verification rules are format rules, and the engineering guidance in the prompts is method (governing documents, units, magnitudes, basis), not values.
+Evidence so far, all on GLM-5.2:
 
-Limitations: `[rubric tasks whose deliverable is a folder can only be checked for new files; IFC/DXF geometry is counted, not checked for clashes; one review round only; ...]`.
+- The six harness versions h7e to h_r6 changed scores on 10 re-run tasks as listed in section 1. Two gains are clear; the rest are inside single-attempt spread.
+- Three `gemini-4` models (argon, carbon, hydrogen) were tried on 3 tasks each through the proxy. Every call returned HTTP 403 ("requires an eligible paid billing account"), so there is no score to report. The harness wrote its gap notes and ended cleanly.
+- The clash, schema and script checks read files, not model output, so they should transfer.
+
+## 4. Efficiency & Scaling
+
+- **Budget per task (R1):** mean 156 model calls (median 143), 115 turns, 11.7 M input tokens and 0.29 M output tokens. Median 44 min, longest 136 min of the 360 allowed; one attempt.
+- **Where the money goes:** 96.4% of input tokens hit the cache. Even so, the cached prefix was the largest cost line: $45.80 of $99.93 agent cost, against $36.94 for output and $17.19 for uncached input. The judge cost $2.89.
+- **Cost per point:** $102.82 for 6.94 points, $14.81 per scored point. The 12 tasks under $2 averaged 0.339 for $14.39 in all. The 17 above $2 averaged 0.169 for $88.44.
+- **Turns, not time, bound the run.** 13 tasks reached the 160-turn budget and took 18 extensions. Every extension was granted with 77-89% of the time still left. Those 13 tasks averaged 0.168. More turns bought little; checks bought the two large gains.
+- **Total spend:** $182.30 of the $215 budget over 6,217 calls (8-11 December): R1 $102.82, the cost-governor A/B $15.48, harness rounds 4-6 $56.12, the rest smoke tests and regrades.
+- **Headroom:** if the 10 re-run tasks keep their last scores, the dev mean is 0.297. This mixes runs and is not a measured score (best per task: 0.305).
+
+## Reproduce
+
+Harness: this commit (h7e, the R1 version); `artifacts/` was exported by the kit's `eval/run.py` from it, with this `submission.yaml`. `tests/run_smoke.sh` needs no key. Numbers: `results_real.csv` via `stats_v6.py`; figures: `fig2_score_cost.py`, `fig3_failures.py`. No task-specific content.

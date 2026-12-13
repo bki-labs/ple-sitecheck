@@ -25,7 +25,7 @@ Six stages per task; three of them never call the model:
    call.
 3. **Work loop**: the kit's streaming loop with a stable, cacheable prefix,
    retries that wait out rate limits within the task's time budget, context
-   compaction and turn/time nudges.
+   compaction, turn/time nudges, a stall nudge and bounded turn extensions.
 4. **Verify and repair** (no tokens): when the model answers without a tool
    call, every deliverable is opened: exists, parses, has the asked shape, no
    formula cells without cached values, no template placeholders. Optional
@@ -52,8 +52,9 @@ switches, the failure modes each targets and the ablation plan.
 | `triage.py`, `checklist.py`, `verify.py`, `parsers.py`, `ple_io.py` | The token-free layers and the file parsers/writers |
 | `taskbridge.py` | The competition protocol (unchanged copy from the kit) |
 | `tests/` | Unit regressions, mock model, fake evaluator, smoke script |
-| `scripts/`, `.github/workflows/` | Dev-run automation (GitHub Actions, Codespaces) |
-| `writeup/` | Stage-1 write-up draft and figures |
+| `scripts/`, `.github/workflows/` | Dev-run automation (GitHub Actions, Codespaces), the paid-run launcher `final_run.sh` with its dollar guard `opus_budget_guard.py`, a judge alias proxy and an API mock for free dev runs |
+| `artifacts/` | The dev-set artifacts exported by the kit's `eval/run.py` from this harness (see Results) |
+| `writeup/` | Stage-1 write-up draft, figures, the per-trial results table and the scripts that compute the numbers and draw the figures |
 | `DESIGN.md` | Architecture, failure model, switches, ablation plan, run commands |
 
 ## Running it
@@ -92,13 +93,36 @@ model, set `model_api: openai-compatible/<name>` and `model_base_url` in
 
 | Model | Dev-set score | $/task | Notes |
 |---|---|---|---|
-| `google-cloud/gemini-3.8-flash` (submitted) | TBD | TBD | full harness |
+| `google-cloud/glm-5.2` (submitted) | 0.239 (29 tasks, one attempt each) | 3.55 | run R1, local judge GLM-5.2 |
 | second model | TBD | TBD | cross-model check |
 
-Scores come from the kit's `eval/run.py` on the public dev set; the
-organisers re-score with the official judge. The committed `artifacts/`
-folder (added at submission time) holds the eval-generated trajectories and
-results only.
+Scores come from the kit's `eval/run.py` on the public dev set with GLM-5.2
+as the local judge (the official judge is Claude Opus 5.5); the organisers
+re-score the artifacts with the official judge.
+
+The committed `artifacts/` folder holds only what `eval/run.py` exported
+(deliverables, final messages, trajectories, `manifest.json`). It was produced
+by the harness in this commit, with this `submission.yaml`: run R1 on
+8-10 December 2026 (25 tasks; one grading retried with `eval/run.py
+--regrade`) plus a run of the 4 tasks whose task images had not finished
+building during R1. `writeup/results_real.csv` lists every graded trial.
+
+## Changes in 0.2.0
+
+- Loop: stall nudge, bounded turn extensions, salvage of archive
+  deliverables (`STALL_NUDGE`, `TURN_EXTEND_*`, `ARCHIVE_SALVAGE`, DESIGN.md
+  section 14); request parameters accepted by Claude Opus 5.5, compaction
+  that keeps thinking blocks valid, optional per-task dollar stop
+  (`TASK_BUDGET_USD`).
+- Verify: the CRLF DXF parser fix; provenance, value-sanity, readback and
+  layer-by-entities checks as switches (variants C and D, DESIGN.md
+  sections 12-13; off in this `submission.yaml`).
+- `submission.yaml` declares `google-cloud/glm-5.2`.
+- Dev-set `artifacts/`, write-up results and scripts added.
+
+Changes made after run R1 (IFC schema and clash checks, a self-check gate,
+a script re-run at verify) are not in this commit. They are being evaluated
+in a full re-run and will be published with their own artifacts.
 
 ## Data terms
 

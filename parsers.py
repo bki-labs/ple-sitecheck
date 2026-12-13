@@ -379,10 +379,20 @@ def parse_ifc(data: bytes, detail: int) -> dict[str, Any]:
       units.append(getattr(u, "Name", None) or getattr(u, "UnitType", ""))
   except Exception:  # pylint: disable=broad-exception-caught
     pass
+  # does the project state a length unit a reader can resolve? (IfcProject.UnitsInContext -> a LENGTHUNIT)
+  length_unit = ""
+  try:
+    for u in project[0].UnitsInContext.Units:
+      if getattr(u, "UnitType", "") == "LENGTHUNIT":
+        length_unit = str((getattr(u, "Prefix", None) or "") + (getattr(u, "Name", None) or "")) or "LENGTHUNIT"
+        break
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    length_unit = ""
+    units.append(f"unreadable: {type(exc).__name__}")
   top = ", ".join(f"{t} x{n}" for t, n in counts.most_common(18))
   total = sum(counts.values())
   return {
-      "ok": True, "kind": "ifc", "schema": schema, "products": products,
+      "ok": True, "kind": "ifc", "schema": schema, "products": products, "length_unit": length_unit,
       "counts": dict(counts), "projects": len(project), "sites": len(site),
       "storeys": len(storeys),
       "summary": _clip(
