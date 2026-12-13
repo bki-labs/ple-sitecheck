@@ -1,0 +1,53 @@
+run,harness,task,domain,grading,score,first_grade_failed,judge_failures,verdict,clash_count,hard_pass_rate,category,turns,model_calls,tok_in,tok_cached,tok_out,agent_min,cost_usd,ledger_calls,tok_cost_usd,r1_ext,r1_first_issues,r1_last_issues,r1_stall,r1_nudge,r1_compactions,r1_placeholder
+r1-E,h7e (R1),backfeed-energization-reply,electrical,rubric,0.1311,0,0,,,,rubric items missed,23,63,1274690,1182336,55974,8.2,0.724,26,0.541,0,0,0,0,0,0,0
+r1-E,h7e (R1),cooling-water-flush-plan,mechanical,checks,0.2833,0,0,ok,,0.0,hard constraint missed,174,197,17106354,16518720,311044,44.2,4.504,176,4.504,1,0,0,0,0,1,0
+r1-E,h7e (R1),data-center-site-model,civil,checks,0.0,0,0,EXTRACTION_FAILED,,,file rejected by grader,164,166,14806871,14135872,960291,136.3,7.144,166,7.144,1,0,0,4,0,1,0
+r1-E,h7e (R1),data-hall-device-takeoff,electrical,checks,0.1739,0,0,OK,,,checks partial,112,143,10168525,9344640,292996,51.7,3.751,114,3.751,0,0,0,0,0,1,0
+r1-E,h7e (R1),data-hall-mep-routing-offset,mechanical,checks,0.0,0,0,ERR_CLASH,52262,,hard gate: clashes,206,263,20072371,19429248,295360,55.7,4.92,208,4.92,2,0,0,0,0,1,0
+r1-E,h7e (R1),data-hall-mep-routing,mechanical,checks,0.0,0,0,ERR_CLASH,26102,,hard gate: clashes,179,229,18187249,17716928,254738,47.1,4.26,181,4.26,1,0,0,0,0,1,0
+r1-E,h7e (R1),division-26-specifications,electrical,checks,0.1527,0,0,ok,,0.0,hard constraint missed,202,238,20416394,19737536,294539,43.1,5.01,204,5.01,2,0,0,0,0,1,0
+r1-E,h7e (R1),emergency-spillway-check,civil,rubric,0.6216,0,0,,,,rubric items missed,42,80,4407911,4202624,104445,16.1,1.444,44,1.335,0,1,0,0,0,0,0
+r1-E,h7e (R1),engineers-estimate-check,civil,rubric,0.0,0,0,,,,deliverable never written,37,42,1489848,1413312,1064089,130.8,5.004,44,4.987,0,1,1,3,4,0,1
+r1-E,h7e (R1),eor-review-corrections,structural,checks-judge,0.1918,0,0,,,,checks partial,156,192,20316484,19860160,501346,77.2,6.04,163,5.625,0,0,0,0,0,0,0
+r1-E,h7e (R1),fill-compaction-acceptance,civil,rubric,0.1111,0,0,,,,rubric items missed,42,80,3083741,2977152,68214,11.8,0.938,44,0.866,0,0,0,0,0,0,0
+r1-E,h7e (R1),fire-solve-convergence,mechanical,rubric,0.2868,0,0,,,,rubric items missed,30,66,3384871,3203776,111504,14.9,1.291,32,1.193,0,0,0,0,0,0,0
+r1-E,h7e (R1),fire-test-validation-memo,mechanical,rubric,0.7404,1,2,,,,rubric items missed,33,71,2961426,2817536,87028,12.9,1.87,40,0.979,0,0,0,0,0,0,0
+r1-E,h7e (R1),foundation-strategy,civil,checks-judge,0.2875,0,0,,,,checks partial,240,297,23237724,22528256,281081,62.0,5.435,243,5.384,2,0,0,0,0,1,0
+r1-E,h7e (R1),frame-extension-method,civil,checks,0.3467,0,0,,,,checks partial,173,263,18033881,17395904,497508,66.4,5.6,185,5.518,1,0,0,1,0,1,0
+r1-E,h7e (R1),heat-rejection-life-cycle-cost,mechanical,checks,0.3,0,0,ok,,0.0,hard constraint missed,224,244,26669223,26011200,423814,85.0,6.428,226,6.428,2,0,0,0,0,1,0
+r1-E,h7e (R1),landscape-sheet-revision,civil,rubric,0.6883,0,0,,,,rubric items missed,20,52,1357149,1233216,60892,9.9,0.693,22,0.614,0,0,0,0,0,0,0
+r1-E,h7e (R1),les-mesh-resolution,mechanical,rubric,0.1098,0,0,,,,rubric items missed,27,61,1741338,1637376,70284,12.0,0.731,29,0.684,0,0,0,0,0,0,0
+r1-E,h7e (R1),lv-cable-sizing,electrical,checks-judge,0.1574,0,0,,,,checks partial,168,184,18870381,18091648,356713,57.3,5.231,171,5.193,1,0,0,0,0,1,0
+r1-E,h7e (R1),mv-conveyance-study,electrical,checks,0.0956,0,0,ok,,0.0,hard constraint missed,211,296,21678370,20969280,300538,45.9,5.251,213,5.251,1,2,0,0,0,1,0
+r1-E,h7e (R1),permission-to-operate-memo,electrical,rubric,0.0682,0,0,,,,rubric items missed,43,96,3811854,3635904,81186,17.0,1.293,46,1.113,0,2,0,0,1,0,0
+r1-E,h7e (R1),roof-deck-design,structural,checks,0.1429,0,0,ok,,0.0,hard constraint missed,202,265,20377713,19443520,714762,103.3,7.175,205,7.175,2,1,0,0,3,2,0
+r1-E,h7e (R1),seismic-diaphragm-shear,structural,checks,0.2084,0,0,ok,,0.0,hard constraint missed,196,235,19025561,18336704,375121,52.1,5.182,198,5.182,1,0,0,0,0,1,0
+r1-E,h7e (R1),shoring-design-verification,civil,rubric,0.2623,0,0,,,,rubric items missed,33,67,4488417,4252544,104553,14.8,1.537,36,1.386,0,0,0,0,0,0,0
+r1-E,h7e (R1),wind-diaphragm-shear,structural,checks,0.2032,0,0,ok,,0.0,hard constraint missed,162,222,16017219,15497600,319707,74.3,4.304,164,4.304,1,0,0,0,0,1,0
+r1b-E,h7e (R1 rerun),footing-settlement-verification,civil,rubric,0.4677,0,0,,,,rubric items missed,45,81,3017903,2882432,60197,9.6,0.916,47,0.858,0,0,0,0,0,0,0
+r1b-E,h7e (R1 rerun),pre-application-capacity-response,electrical,rubric,0.3333,0,0,,,,rubric items missed,99,138,12537963,12164544,158337,25.5,3.198,102,2.923,0,1,0,0,1,0,0
+r1b-E,h7e (R1 rerun),solar-supplemental-review,electrical,rubric,0.2208,0,0,,,,rubric items missed,42,85,3323597,3197696,69322,10.4,0.986,44,0.929,0,0,0,0,0,0,0
+r1b-E,h7e (R1 rerun),solar-witness-test-package,electrical,rubric,0.3582,0,0,,,,rubric items missed,60,121,7555376,7325184,120774,21.6,1.963,62,1.879,0,0,0,0,0,0,0
+ab2-E,h_r2 cost governor,data-hall-device-takeoff,electrical,checks,0.1739,0,0,OK,,,checks partial,100,147,6125020,4766912,229113,51.8,3.577,104,3.577,,,,,,,
+ab2-E,h_r2 cost governor,eor-review-corrections,structural,checks-judge,,1,4,,,,no grade (judge),112,175,7225146,5974464,245496,35.1,4.237,124,3.668,,,,,,,
+ab2-E,h_r2 cost governor,foundation-strategy,civil,checks-judge,0.0,0,0,,,,checks partial,112,166,7210261,6075648,207503,34.1,3.393,116,3.352,,,,,,,
+ab2-E,h_r2 cost governor,les-mesh-resolution,mechanical,rubric,0.1098,0,0,,,,rubric items missed,32,65,1556120,1488128,52154,7.6,0.603,34,0.533,,,,,,,
+ab2-E,h_r2 cost governor,mv-conveyance-study,electrical,checks,0.1495,0,0,ok,,0.0,hard constraint missed,150,218,9591167,8582528,239607,48.9,3.668,153,3.668,,,,,,,
+r2t-E,h7e regrade test,fire-test-validation-memo,mechanical,rubric,0.7308,1,3,,,,rubric items missed,20,56,1344478,1231040,66418,8.9,1.496,27,0.623,,,,,,,
+r4a-E,h_r4,data-center-site-model,civil,checks,0.0,0,0,GEOMETRY_INVALID,,,file rejected by grader,240,292,24250640,23005184,559614,192.9,11.737,423,7.427,,,,,,,
+r4a-E,h_r4,data-hall-mep-routing,mechanical,checks,0.0,0,0,ERR_VALIDATE,,,file rejected by grader,179,258,17488228,16946432,267938,71.0,5.429,203,4.31,,,,,,,
+r4b-E,h_r4,emergency-spillway-check,civil,rubric,0.2703,0,0,,,,rubric items missed,41,82,3873130,3729536,98503,13.9,1.378,48,1.157,,,,,,,
+r4b-E,h_r4,fire-test-validation-memo,mechanical,rubric,0.4471,0,0,,,,rubric items missed,46,94,3368747,3233920,66182,9.6,2.314,93,0.933,,,,,,,
+r4b-E,h_r4,landscape-sheet-revision,civil,rubric,0.7532,0,0,,,,rubric items missed,48,95,5301914,5127808,93040,13.2,2.541,102,1.371,,,,,,,
+r5a-E,h_r5a (c30d981),data-center-site-model,civil,checks,1.0,0,0,FEASIBLE,,,full marks,83,96,9984665,9641344,374921,55.2,7.349,214,3.48,,,,,,,
+r5a-E,h_r5a (c30d981),data-hall-mep-routing,mechanical,checks,0.0,0,0,ERR_CLASH,250,,hard gate: clashes,129,172,14647716,14276608,307049,48.6,6.601,186,3.869,,,,,,,
+r5b-E,h_r5 (7d8ab9c),data-hall-mep-routing,mechanical,checks,0.5117,0,0,OK,0,,checks partial,229,295,26588353,26185920,334772,79.2,9.319,327,5.702,,,,,,,
+r5b-E,h_r5 (7d8ab9c),emergency-spillway-check,civil,rubric,0.3784,0,0,,,,rubric items missed,38,70,3032338,2895232,90825,12.6,1.503,50,0.997,,,,,,,
+r5b-E,h_r5 (7d8ab9c),fire-test-validation-memo,mechanical,rubric,0.7404,1,1,,,,rubric items missed,27,64,1881682,1780864,90727,15.6,5.572,182,0.79,,,,,,,
+r5b-E,h_r5 (7d8ab9c),landscape-sheet-revision,civil,rubric,0.9221,0,0,,,,rubric items missed,21,56,1658115,1517632,81781,10.7,1.321,60,0.769,,,,,,,
+r5c-E,h_r5 (7d8ab9c),data-hall-mep-routing-offset,mechanical,checks,0.0,0,0,ERR_EXEC,,,file rejected by grader,240,334,25368365,24585216,444486,69.7,6.494,243,6.494,,,,,,,
+r5c-E,h_r5 (7d8ab9c),engineers-estimate-check,civil,rubric,0.087,0,0,,,,rubric items missed,81,66,4313135,3986560,561443,101.6,3.507,83,3.486,,,,,,,
+r5c-E,h_r5 (7d8ab9c),fill-compaction-acceptance,civil,rubric,0.1019,0,0,,,,rubric items missed,23,60,1397676,1295296,54292,14.2,0.669,25,0.564,,,,,,,
+r5c-E,h_r5 (7d8ab9c),mv-conveyance-study,electrical,checks,0.1754,0,0,ok,,0.0,hard constraint missed,217,290,21716506,20948096,286914,71.2,5.271,219,5.271,,,,,,,
+r5c-E,h_r5 (7d8ab9c),permission-to-operate-memo,electrical,rubric,0.0682,0,0,,,,rubric items missed,46,109,4958729,4743552,84692,23.7,1.528,49,1.338,,,,,,,
+r5d-E,h_r6 (e499778),data-hall-mep-routing-offset,mechanical,checks,0.0,0,0,ERR_CLASH,74,,hard gate: clashes,237,329,24106718,23278144,484767,90.2,6.552,239,6.552,,,,,,,

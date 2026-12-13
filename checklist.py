@@ -340,6 +340,8 @@ def _members(text: str) -> dict[str, Deliverable]:
     section = "\n".join(body)
     if d.kind in ("xlsx", "xlsm"):
       _sheets_from_section(section, d)
+    if d.kind in ("csv", "tsv") and not d.sheets:
+      _columns_from_fence(section, d)
     if d.kind == "dxf":
       for lm in LAYER_RE.finditer(section):
         for lname in TICKS_RE.findall(lm.group(0)):
@@ -407,11 +409,21 @@ def _sheets_from_section(section: str, d: Deliverable) -> None:
             d.sheets[sn.group(1)].append(c)
   # "header row carries exactly these columns:" followed by a code fence
   if not d.sheets:
-    for hm in re.finditer(r"(columns?|headers?)[^\n]{0,80}:\s*\n+```[a-z]*\n(.*?)```", section, re.S | re.I):
-      cols = _split_cols([hm.group(2).replace("\n", " ")])
-      if len(cols) >= 2:
-        d.sheets["*"] = cols
-        break
+    _columns_from_fence(section, d)
+
+
+FENCED_COLUMNS_RE = re.compile(
+    r"(columns?|headers?)[^\n]{0,80}(?:\n[^\n]{1,80})?:\s*\n+```[a-z]*\n(.*?)```", re.S | re.I
+)
+
+
+def _columns_from_fence(section: str, d: Deliverable) -> None:
+  """ "... columns, exactly these names:" followed by a code fence: the header some sheet (or the CSV) must carry."""
+  for hm in FENCED_COLUMNS_RE.finditer(section):
+    cols = _split_cols([hm.group(2).replace("\n", " ")])
+    if len(cols) >= 2:
+      d.sheets["*"] = cols
+      break
 
 
 def _sheets_from_text(text: str, d: Deliverable) -> None:

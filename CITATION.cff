@@ -13,8 +13,8 @@ authors:
 license: Apache-2.0
 repository-code: "https://github.com/bki-labs/ple-sitecheck"
 url: "https://github.com/bki-labs/ple-sitecheck"
-version: 0.1.0
-date-released: 2026-11-12
+version: 0.2.0
+date-released: 2026-12-13
 keywords:
   - LLM agents
   - agent harness

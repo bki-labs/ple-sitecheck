@@ -25,15 +25,23 @@ Six stages per task; three of them never call the model:
    call.
 3. **Work loop**: the kit's streaming loop with a stable, cacheable prefix,
    retries that wait out rate limits within the task's time budget, context
-   compaction and turn/time nudges.
+   compaction, turn/time nudges, a stall nudge and bounded turn extensions.
+   `toolbox_py` (switch `TOOLBOX_PY`) runs model-written Python with the
+   harness's libraries, writing only under the task's output folder.
 4. **Verify and repair** (no tokens): when the model answers without a tool
    call, every deliverable is opened: exists, parses, has the asked shape, no
    formula cells without cached values, no template placeholders. Optional
    switches add provenance (designations must occur in the input documents),
-   substance, value-sanity and layer-by-entities checks. Findings go back as a
-   to-do list for bounded repair rounds.
-5. **Review round**: one prompted self-check of the governing numbers, units
-   and the clause each came from.
+   substance, value-sanity and layer-by-entities checks. Since 0.2.0, IFC
+   deliverables are validated against the schema and its EXPRESS rules
+   (`IFC_GEOM_CHECK`), solids overlapping by more than 2 mm are reported when
+   the brief asks for a clash-free model, and a script deliverable is run
+   again (`SCRIPT_FAILS` on a non-zero exit). Findings go back as a to-do list
+   for bounded repair rounds.
+5. **Review and self-check**: one prompted check of the governing numbers,
+   units and the clause each came from; with `SELF_CHECK` the model lists the
+   brief's hard constraints with measured values and the finish is refused
+   while one is unmet (`SELF_CHECK_ROUNDS` times at most).
 6. **Final message**: the model's structured summary plus the harness's own
    list of files it opened and parsed.
 
@@ -50,10 +58,12 @@ switches, the failure modes each targets and the ablation plan.
 | `harness.py` | Orchestration: triage, checklist, work loop, verification, review, summary |
 | `engine.py` | Model loop (adapted from the kit's `custom-openai` sample) |
 | `triage.py`, `checklist.py`, `verify.py`, `parsers.py`, `ple_io.py` | The token-free layers and the file parsers/writers |
+| `selfcheck.py`, `toolbox.py` | Self-check gate and the `toolbox_py` tool |
 | `taskbridge.py` | The competition protocol (unchanged copy from the kit) |
 | `tests/` | Unit regressions, mock model, fake evaluator, smoke script |
-| `scripts/`, `.github/workflows/` | Dev-run automation (GitHub Actions, Codespaces) |
-| `writeup/` | Stage-1 write-up draft and figures |
+| `scripts/`, `.github/workflows/` | Dev-run automation (GitHub Actions, Codespaces), the paid-run launcher `final_run.sh` with its dollar guard `opus_budget_guard.py`, a judge alias proxy and an API mock for free dev runs |
+| `artifacts/` | The dev-set artifacts exported by the kit's `eval/run.py` (see Results) |
+| `writeup/` | Stage-1 write-up draft, figures and the per-trial results table |
 | `DESIGN.md` | Architecture, failure model, switches, ablation plan, run commands |
 
 ## Running it
@@ -92,13 +102,36 @@ model, set `model_api: openai-compatible/<name>` and `model_base_url` in
 
 | Model | Dev-set score | $/task | Notes |
 |---|---|---|---|
-| `google-cloud/gemini-3.8-flash` (submitted) | TBD | TBD | full harness |
+| `google-cloud/glm-5.2` (submitted) | 0.239 (29 tasks, one attempt each) | 3.55 | run R1, local judge GLM-5.2 |
 | second model | TBD | TBD | cross-model check |
 
-Scores come from the kit's `eval/run.py` on the public dev set; the
-organisers re-score with the official judge. The committed `artifacts/`
-folder (added at submission time) holds the eval-generated trajectories and
-results only.
+Scores come from the kit's `eval/run.py` on the public dev set with GLM-5.2
+as the local judge (the official judge is Claude Opus 5.5); the organisers
+re-score the artifacts with the official judge.
+
+The committed `artifacts/` folder holds only what `eval/run.py` exported
+(deliverables, final messages, trajectories, `manifest.json`). It comes from
+run R1 (25 tasks, one grading retried with `--regrade`) plus a re-run of the
+4 tasks whose task images timed out during R1, all on the harness of
+8 December (0.1.x line with the loop changes listed below, before the
+verify-side checks). The harness in this commit (0.2.0) adds those checks,
+measured on re-runs of 10 tasks (see `writeup/`); it did not produce these
+artifacts, so the kit's review reports a harness-digest mismatch for them.
+`writeup/results_real.csv` lists every graded trial with the harness version
+that produced it.
+
+## Changes in 0.2.0
+
+- `toolbox_py` tool and the self-check gate (`TOOLBOX_PY`, `SELF_CHECK`).
+- IFC schema and EXPRESS-rule validation, clash check and script re-run at
+  verify (`IFC_GEOM_CHECK`; clash check and script re-run on when the brief
+  calls for them).
+- Loop: stall nudge, turn extensions, salvage of archive deliverables
+  (`STALL_NUDGE`, `TURN_EXTEND_*`, `ARCHIVE_SALVAGE`); request parameters
+  accepted by Claude Opus 5.5, compaction that keeps thinking blocks valid,
+  optional per-task dollar stop (`TASK_BUDGET_USD`).
+- `submission.yaml` declares `google-cloud/glm-5.2`.
+- Dev-set `artifacts/` and the write-up results added.
 
 ## Data terms
 

@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import os
+import shlex
 import posixpath
 import re
 import zipfile
@@ -73,6 +75,199 @@ class Report:
   def passed(self) -> bool:
     return not self.issues
 
+
+# IFC_GEOM_CHECK: an IFC deliverable is also opened from disk, validated against its schema (attribute order, types,
+# required attributes, GlobalIds: what hand-typed STEP text gets wrong) and its solids are extracted with the geometry
+# kernel, all in a child process (a kernel crash must not take the harness down). Set by the harness.
+IFC_GEOM = False
+IFC_GEOM_PRODUCTS = int(os.environ.get("IFC_GEOM_PRODUCTS", "150"))
+IFC_GEOM_SECONDS = int(os.environ.get("IFC_GEOM_SECONDS", "40"))
+# CLASH_CHECK: when the brief asks for a clash-free model, solids whose bounding boxes overlap by more than
+# CLASH_TOL_M on every axis are reported (axis-aligned runs, racks and columns: the box is the solid). For a
+# script deliverable the model.ifc next to it is checked. Set by the harness.
+CLASH_CHECK = False
+CLASH_TOL_M = float(os.environ.get("CLASH_TOL_M", "0.002"))
+SCRIPT_RUN_SECONDS = int(os.environ.get("SCRIPT_RUN_SECONDS", "300"))
+CLASH = "CLASH"
+GEOMETRY = "GEOMETRY"
+SCHEMA = "SCHEMA"
+_GEOM_MARK = "IFC-GEOM-RESULT "
+_GEOM_SCRIPT = r"""
+import json, sys, time
+out = {"opened": False}
+try:
+    import ifcopenshell, ifcopenshell.geom
+    f = ifcopenshell.open(sys.argv[1])
+    out["opened"] = True
+    limit, budget = int(sys.argv[2]), float(sys.argv[3])
+    products = f.by_type("IfcProduct")
+    shaped = [p for p in products if getattr(p, "Representation", None)]
+    out.update(products=len(products), shaped=len(shaped), tried=0, failed=0, errors=[], invalid=0, violations=[])
+    try:
+        import ifcopenshell.validate
+        log = ifcopenshell.validate.json_logger()
+        try:  # EXPRESS WHERE rules (what the graders check) need pytest inside ifcopenshell; schema-only without it
+            ifcopenshell.validate.validate(f, log, express_rules=True)
+        except ImportError:
+            log = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(f, log, express_rules=False)
+        texts = [" ".join(str(s.get("message") or "").split()) for s in log.statements]
+        out["invalid"] = len(texts)
+        texts.sort(key=lambda t: "IfcGloballyUniqueId" in t)  # structural violations before id format ones
+        out["violations"] = [t[:260] for t in texts[:4]]
+    except Exception as exc:
+        out["validate_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    step = max(1, len(shaped) // max(limit, 1))
+    settings = ifcopenshell.geom.settings()
+    t0 = time.time()
+    for p in shaped[::step][:limit]:
+        if time.time() - t0 > budget:
+            out["stopped"] = True
+            break
+        out["tried"] += 1
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, p)
+            if not len(shape.geometry.verts):
+                raise ValueError("the shape has no vertices")
+        except Exception as exc:
+            out["failed"] += 1
+            if len(out["errors"]) < 3:
+                out["errors"].append(f"#{p.id()} {p.is_a()}: {type(exc).__name__}: {str(exc)[:140]}")
+    if len(sys.argv) > 4 and float(sys.argv[4]) > 0:
+        import numpy as np
+        tol = float(sys.argv[4])
+        skip = ("IfcSpace", "IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcOpeningElement", "IfcVirtualElement",
+                "IfcAnnotation", "IfcGrid", "IfcSpatialZone", "IfcExternalSpatialElement")
+        ws = ifcopenshell.geom.settings()
+        ws.set("use-world-coords", True)
+        it = ifcopenshell.geom.iterator(ws, f, include=[p for p in shaped if p.is_a() not in skip])
+        boxes = []
+        if it.initialize():
+            while time.time() - t0 < 2 * budget:
+                sh = it.get()
+                v = np.array(sh.geometry.verts).reshape(-1, 3)
+                if len(v):
+                    boxes.append((f.by_id(sh.id), v.min(0), v.max(0)))
+                if not it.next():
+                    break
+            else:
+                out["clash_stopped"] = True
+        lo = np.array([b[1] for b in boxes]).reshape(-1, 3)
+        hi = np.array([b[2] for b in boxes]).reshape(-1, 3)
+        order = np.argsort(lo[:, 0]) if len(boxes) else []
+        pairs = []
+        for k, i in enumerate(order):
+            for j in order[k + 1:]:
+                if lo[j, 0] >= hi[i, 0] - tol:
+                    break
+                ov = np.minimum(hi[i], hi[j]) - np.maximum(lo[i], lo[j])
+                if (ov > tol).all():
+                    pairs.append((float(ov.min()), i, j))
+        pairs.sort(reverse=True)
+        def name(e):
+            return f"{e.is_a()} '{getattr(e, 'Name', None) or e.GlobalId}'"
+        out["solids"] = len(boxes)
+        out["clashes"] = len(pairs)
+        from collections import Counter
+        out["clash_kinds"] = [f"{a} x {b}: {n}" for (a, b), n in Counter(
+            tuple(sorted((boxes[i][0].is_a(), boxes[j][0].is_a()))) for _, i, j in pairs).most_common(6)]
+        out["clash_examples"] = [f"{name(boxes[i][0])} x {name(boxes[j][0])} ({ov * 1000:.0f} mm)" for ov, i, j in pairs[:6]]
+except Exception as exc:
+    out["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+print("IFC-GEOM-RESULT " + json.dumps(out))
+"""
+
+
+async def ifc_geometry(data: bytes, clash: bool = False) -> dict[str, Any]:
+  """Opens IFC bytes from a file and extracts solids of up to IFC_GEOM_PRODUCTS products, in a child process.
+
+  Returns the child's counts (`opened`, `products`, `shaped`, `tried`, `failed`, `errors`, `error`), or
+  `{"skipped": why}` when the check itself did not finish (time limit, kernel crash): that is not a finding.
+  """
+  import json  # pylint: disable=g-import-not-at-top
+  import shutil  # pylint: disable=g-import-not-at-top
+  import sys  # pylint: disable=g-import-not-at-top
+  import tempfile  # pylint: disable=g-import-not-at-top
+
+  import toolbox  # pylint: disable=g-import-not-at-top
+
+  folder = tempfile.mkdtemp(prefix="ifcgeom_")
+  try:
+    path = os.path.join(folder, "model.ifc")
+    with open(path, "wb") as fh:
+      fh.write(data)
+    code, timed_out, text = await toolbox.execute(
+        [sys.executable, "-B", "-c", _GEOM_SCRIPT, path, str(IFC_GEOM_PRODUCTS), str(IFC_GEOM_SECONDS),
+         str(CLASH_TOL_M if clash else 0)],
+        folder, 3 * IFC_GEOM_SECONDS + 30,
+    )
+  except OSError as exc:
+    return {"skipped": f"could not start: {exc}"}
+  finally:
+    shutil.rmtree(folder, ignore_errors=True)
+  for line in reversed(text.splitlines()):
+    if line.startswith(_GEOM_MARK):
+      try:
+        return json.loads(line[len(_GEOM_MARK):])
+      except ValueError:
+        break
+  return {"skipped": "time limit" if timed_out else f"the check ended with exit code {code}: {text[-200:]}"}
+
+
+def geometry_findings(path: str, res: dict[str, Any]) -> tuple[list[str], str]:
+  """(issues, ok line) for one IFC deliverable from ifc_geometry()'s result."""
+  if res.get("skipped"):
+    return [], ""
+  if not res.get("opened"):
+    return [
+        f"CORRUPT: {path} does not open with ifcopenshell.open() ({res.get('error')}); write the model with"
+        " ifcopenshell, not as hand-typed STEP text, and open it again before you finish"
+    ], ""
+  if res.get("error"):
+    return [], ""
+  products, shaped = int(res.get("products") or 0), int(res.get("shaped") or 0)
+  tried, failed = int(res.get("tried") or 0), int(res.get("failed") or 0)
+  found = []
+  if res.get("clashes"):
+    found.append(
+        f"{CLASH}: {path}: {res['clashes']} pair(s) of solids overlap by more than {CLASH_TOL_M * 1000:.0f} mm (world"
+        f" bounding boxes of {res.get('solids')} solids). By kind: " + "; ".join(res.get("clash_kinds") or [])
+        + ". Largest: " + "; ".join(res.get("clash_examples") or [])
+        + ". The brief requires zero hard clashes: one is enough to score the model zero. Move or reroute those"
+        " elements (change elevation, offset around columns, stop a segment short of the next one instead of"
+        " overlapping at joints), rebuild the model and check again until this count is 0"
+    )
+  if res.get("invalid"):
+    found.append(
+        f"{SCHEMA}: {path}: ifcopenshell.validate reports {res['invalid']} violation(s) of the IFC schema (attributes in"
+        " the wrong position or of the wrong type, a required attribute left empty, an invalid GlobalId), for example: "
+        + " | ".join(res.get("violations") or [])
+        + ". A grader that reads these entities raises an error and scores the file zero. Create every entity through"
+        " ifcopenshell (file.create_entity(...) with named attributes, ifcopenshell.guid.new() for GlobalIds) instead of"
+        " typing STEP lines, then run `import ifcopenshell.validate as v; log = v.json_logger(); v.validate(f, log);"
+        " print(len(log.statements))` until it prints 0"
+    )
+  if products and not shaped:
+    return found + [
+        f"{GEOMETRY}: {path}: none of its {products} IfcProduct entities carries a shape (Representation is empty), so a"
+        " grader that extracts geometry finds nothing. Give each element a body (profile + extrusion, placement) with"
+        " ifcopenshell and check it with ifcopenshell.geom.create_shape()"
+    ], ""
+  if failed:
+    return found + [
+        f"{GEOMETRY}: {path}: the geometry kernel (ifcopenshell.geom.create_shape) fails on {failed} of the {tried}"
+        f" products tried ({shaped} of {products} carry a shape): " + "; ".join(res.get("errors") or [])
+        + ". A grader that extracts solids rejects such a file whatever its content. Rebuild those elements with"
+        " ifcopenshell (closed 2D profile, extrusion depth > 0, placement) and run create_shape() on every product"
+    ], ""
+  if found:
+    return found, ""
+  return [], f"{path}: passes IFC schema validation; geometry extracted for {tried} of {shaped} shaped products"
+
+
+# SELF_CHECK: the format gate (selfcheck.format_finding): a data deliverable that holds a script, or does not start
+# as its format does, is CORRUPT whatever a lenient parser makes of it. Set by the harness.
+FORMAT_GATE = False
 
 # DXF_LAYER_CHECK (variant D): a required drawing layer counts when entities
 # sit on it, not when its name is in the layer table. Set by the harness.
@@ -159,6 +354,105 @@ async def write_placeholders(session: taskbridge.Session, cl: Any, report: Repor
   return written
 
 
+# ARCHIVE_SALVAGE: the packing step done by the harness when the model wrote the component files and never built the
+# archive (or built it somewhere else). Runs inside the task container; knows only the archive path and the member
+# names the brief lists. A real archive already at the path is never touched.
+_ASSEMBLE_SCRIPT = r"""
+import json, os, sys, zipfile
+spec = json.loads(sys.argv[1])
+target, members, roots = spec["path"], spec["members"], spec["roots"]
+out = {"packed": {}, "missing": [], "skipped": ""}
+if os.path.isfile(target) and os.path.getsize(target) > 0:
+    try:
+        names = zipfile.ZipFile(target).namelist()
+    except Exception:
+        names = []
+    if names and "PLACEHOLDER_README.txt" not in names:
+        out["skipped"] = "a real archive exists"
+        print(json.dumps(out)); sys.exit(0)
+home = os.path.dirname(target)
+SKIP = {"proc", "sys", "dev", "node_modules", ".git", "__pycache__", "site-packages", "dist-packages", ".venv", "venv"}
+found = {}
+def consider(key, path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    if not os.path.isfile(path) or st.st_size == 0 or os.path.abspath(path) == os.path.abspath(target):
+        return
+    rank = (os.path.dirname(os.path.abspath(path)) == os.path.abspath(home), st.st_mtime)
+    if key not in found or rank > found[key][0]:
+        found[key] = (rank, path)
+if members:
+    want = {m.lower(): m for m in members}
+    seen = 0
+    for root in roots:
+        for base, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in SKIP]
+            seen += len(files)
+            if seen > 200000:
+                break
+            for f in files:
+                if f.lower() in want:
+                    consider(want[f.lower()], os.path.join(base, f))
+    out["missing"] = [m for m in members if m not in found]
+elif os.path.isdir(home):
+    for f in sorted(os.listdir(home))[:200]:
+        if not f.startswith(".") and not f.lower().endswith(".zip"):
+            consider(f, os.path.join(home, f))
+if found and sum(os.path.getsize(p) for _, p in found.values()) <= spec["max_bytes"]:
+    os.makedirs(home, exist_ok=True)
+    tmp = target + ".assembling"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, (_, path) in sorted(found.items()):
+            zf.write(path, name)
+            out["packed"][name] = path
+    os.replace(tmp, target)
+print(json.dumps(out))
+"""
+ASSEMBLE_MAX_BYTES = 25 * 1024 * 1024
+
+
+def assemble_command(path: str, members: list[str], roots: list[str]) -> str:
+  """The shell command that packs `path` from member files found under `roots` (run inside the task container)."""
+  import json  # pylint: disable=g-import-not-at-top
+  spec = {"path": path, "members": list(members), "roots": list(roots), "max_bytes": ASSEMBLE_MAX_BYTES}
+  return f"python3 -c {_q(_ASSEMBLE_SCRIPT)} {_q(json.dumps(spec))}"
+
+
+async def assemble_archives(session: taskbridge.Session, cl: Any, report: Report) -> list[str]:
+  """Packs a missing (or placeholder) zip deliverable from the member files on disk; returns one note per archive."""
+  import json  # pylint: disable=g-import-not-at-top
+  import posixpath  # pylint: disable=g-import-not-at-top
+  notes = []
+  for d in cl.deliverables:
+    if d.kind != "zip":
+      continue
+    if not any(i.startswith(("MISSING: " + d.path, "EMPTY: " + d.path, "PLACEHOLDER: " + d.path)) for i in report.issues):
+      continue
+    roots = []
+    for r in (posixpath.dirname(d.path), getattr(cl, "base", ""), getattr(cl, "workdir", ""), "/tmp"):
+      if r and r != "/" and not any(r == q or r.startswith(q.rstrip("/") + "/") for q in roots):
+        roots.append(r)
+    try:
+      res = await session.exec(assemble_command(d.path, d.members, roots), timeout_sec=120)
+      out = json.loads((res.get("output") or "").strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError, AttributeError):
+      continue
+    packed = out.get("packed") or {}
+    if not packed:
+      continue
+    name = d.path.rsplit("/", 1)[-1]
+    note = (
+        f"{name} was packed by the harness from the files the model had written ("
+        + ", ".join(f"{m} from {posixpath.dirname(p) or '/'}" for m, p in sorted(packed.items())[:12]) + ")"
+        + (f"; still missing from it: {', '.join(out.get('missing') or [])}" if out.get("missing") else "")
+    )
+    notes.append(note)
+    await session.log("salvage: " + note)
+  return notes
+
+
 def is_placeholder(info: dict[str, Any]) -> bool:
   """Whether a parsed deliverable is one of our placeholders."""
   kind = info.get("kind")
@@ -198,7 +492,43 @@ async def verify(session: taskbridge.Session, cl: Any) -> Report:
       continue
     import base64  # pylint: disable=g-import-not-at-top
     data = base64.b64decode(result.get("content_b64") or "")
+    before = len(issues)
     _check_bytes(d.path, data, d, issues, ok, templates=templates, report=report)
+    if IFC_GEOM and parsers.ext_of(d.path) == "ifc" and not any(
+        i.startswith(("CORRUPT", "PLACEHOLDER")) for i in issues[before:]):
+      res = await ifc_geometry(data, CLASH_CHECK)
+      found, note = geometry_findings(d.path, res)
+      issues += found
+      if note:
+        ok.append(note)
+      if res.get("skipped"):
+        await session.log(f"verify: geometry check of {d.path} skipped: {res['skipped']}"[:400])
+    if IFC_GEOM and CLASH_CHECK and parsers.ext_of(d.path) == "py":
+      sibling = d.path.rsplit("/", 1)[0] + "/model.ifc" if "/" in d.path else "model.ifc"
+      # The grader runs the final script itself: run it again here so a script edited after the
+      # last check (and now failing) is caught, and the model checked below is the one it builds.
+      folder, name = (d.path.rsplit("/", 1) if "/" in d.path else (".", d.path))
+      try:
+        run = await session.exec(f"cd {shlex.quote(folder)} && timeout {SCRIPT_RUN_SECONDS} python3 {shlex.quote(name)} 2>&1 | tail -c 1500; exit ${{PIPESTATUS[0]}}",
+                                 timeout_sec=SCRIPT_RUN_SECONDS + 30)
+      except taskbridge.TaskError as exc:
+        run = {"exit_code": None, "output": str(exc)}
+      code = run.get("exit_code")
+      if code not in (0, None) or run.get("timed_out"):
+        tail = (run.get("output") or "").strip()[-700:]
+        issues.append(f"SCRIPT_FAILS: {d.path} exits with code {code} when run as `python3 {name}` from {folder}"
+                      f" (the grader runs it exactly like this and scores a failing script 0). Fix it and run it again. Output tail: {tail}")
+        continue
+      try:
+        side = await session.read_result(sibling)
+      except taskbridge.TaskError:
+        side = {}
+      if side.get("ok") and not side.get("truncated") and int(side.get("size") or 0):
+        res = await ifc_geometry(base64.b64decode(side.get("content_b64") or ""), True)
+        found, note = geometry_findings(f"{sibling} (built by {d.path}; run the script again after every change)", res)
+        issues += found
+        if note:
+          ok.append(note)
   report.issues, report.ok = issues, ok
   return report
 
@@ -318,6 +648,13 @@ def _check_bytes(
 ) -> None:
   """Parses `data` as `path`'s kind and checks it against `d`'s expectations."""
   label = f"{inside}{path}"
+  if FORMAT_GATE:
+    import selfcheck  # pylint: disable=g-import-not-at-top
+
+    finding = selfcheck.format_finding(label, path, data)
+    if finding:
+      issues.append(finding)
+      return
   info = parsers.parse(path, data, detail=400)
   kind = info.get("kind")
   if not info.get("ok"):
@@ -367,6 +704,9 @@ def _check_bytes(
     for want, cols in d.sheets.items():
       if "::" in want:
         continue
+      if want == "*":
+        _check_any_sheet(label, sheets, cols, issues)
+        continue
       if want not in sheets:
         close = [s for s in sheets if s.lower().strip() == want.lower().strip()]
         issues.append(
@@ -413,6 +753,13 @@ def _check_bytes(
       issues.append(f"{label}: IFC schema is {info['schema']}; the brief likely wants IFC4")
     if info["projects"] != 1 or info["sites"] == 0:
       issues.append(f"{label}: IFC needs exactly one IfcProject and at least one IfcSite (found {info['projects']} / {info['sites']})")
+    if info["projects"] and not info.get("length_unit"):
+      issues.append(
+          f"{label}: the IfcProject states no length unit a reader can resolve (UnitsInContext must be an"
+          " IfcUnitAssignment whose Units hold an IfcSIUnit or conversion unit with UnitType LENGTHUNIT); a grader that"
+          " scales geometry by the project unit rejects the file before reading anything else. Write the model with"
+          " ifcopenshell (not as hand-typed STEP text) and read it back with ifcopenshell.open()"
+      )
     ok.append(f"{label}: IFC {info['schema']}, {info['products']} products")
     return
   if kind == "dxf":
@@ -433,6 +780,14 @@ def _check_bytes(
   if kind == "csv":
     if info["rows"] < 2:
       issues.append(f"{label}: CSV has no data rows")
+    cols = d.sheets.get("*") or []
+    header = [str(h).strip() for h in info["header"]]
+    missing = [c for c in cols if c not in header]
+    if missing:
+      issues.append(
+          f"{label}: header row lacks the columns {missing[:12]} the brief names (row 1 is {header[:12]}); a reader that"
+          " looks columns up by name finds nothing under a missing or renamed header"
+      )
     ok.append(f"{label}: CSV, {info['rows']} rows, header {info['header'][:10]}")
     return
   if kind == "py":
@@ -444,6 +799,31 @@ def _check_bytes(
     ok.append(f"{label}: text, {info['lines']} lines")
     return
   ok.append(f"{label}: {kind}, {len(data)} bytes")
+
+
+def _check_any_sheet(label: str, sheets: dict[str, Any], cols: list[str], issues: list[str]) -> None:
+  """The brief names a header row without naming the sheet: one sheet must carry it as its row 1."""
+  if not cols:
+    return
+  best, best_hit, best_header = "", -1, []
+  for name, sheet in sheets.items():
+    header = [str(h).strip() for h in sheet["header"]]
+    hit = sum(1 for c in cols if c in header)
+    if hit > best_hit:
+      best, best_hit, best_header = name, hit, header
+  if best_hit == len(cols):
+    if sheets[best]["rows"] < 2:
+      issues.append(f"{label} sheet `{best}`: has no data rows under the header")
+    return
+  if best_hit <= 0:
+    issues.append(
+        f"{label}: no sheet has the header row the brief asks for ({cols[:12]}) as its first row (row 1 of sheet"
+        f" `{best}` is {best_header[:10]}); a reader that looks columns up by name reads zero rows from this workbook."
+        " Write the header as row 1, spelled exactly, with the data under it"
+    )
+    return
+  missing = [c for c in cols if c not in best_header]
+  issues.append(f"{label} sheet `{best}`: header lacks columns {missing[:12]} (header row 1 is {best_header[:16]})")
 
 
 def _member_spec(zipd: Any, name: str) -> Any:
@@ -489,11 +869,34 @@ _DATE_RE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}")
 _PATTERN_RE = re.compile(r"\d+[/x]\d+([/x]\d+)?")  # 36/7, 2x4, 12x12x1
 _CLASS_RE = re.compile(r"[A-Za-z]{2,12} ?[A-Z0-9]")  # Type B, Grade 5, Class C
 _STOP = {"n/a", "na", "none", "tbd", "tbc", "yes", "no", "ok", "pass", "fail", "true", "false", "null", "nan", "n.a.", "see", "ref", "ref.", "-", "--"}
-_FREE_TEXT_COLS = ("id", "name", "description", "notes", "note", "comment", "comments", "remark", "remarks", "title")
+_FREE_TEXT_COLS = (
+    "id", "name", "description", "notes", "note", "comment", "comments", "remark", "remarks", "title",
+    "unit", "units", "equation", "formula", "expression",
+)
+# unit strings are not designations: USD/sf, in^2, kips/ft, kN/m2
+_UNIT_WORDS = frozenset(
+    "m mm cm km ft in yd mi sf sy cy lf ea n kn mn lb lbs lbf kip kips ton tons t kg g pa kpa mpa gpa psi psf ksi ksf pcf plf klf"
+    " usd eur gbp pln s sec min h hr hrs day w kw mw va kva mva v kv a ka ohm hz c f k deg rad l gal cfm gpm btu lm lx j kj"
+    " kwh mph fps".split()
+)
+_UNIT_PART_RE = re.compile(r"([A-Za-z$%°µ]{1,6})(\^?-?\d)?")
+
+
+def unit_expression(value: str) -> bool:
+  """Unit tokens joined by / * ^ (with exponents), every one a known unit: `USD/sf`, `in^2`, `kips/ft`."""
+  v = value.strip().replace("·", "*").replace("×", "*")
+  if not re.search(r"[/*^]", v) and not re.fullmatch(r"[A-Za-z]{1,4}\d", v):
+    return False
+  parts = [p for p in re.split(r"[/*]", v)]
+  for p in parts:
+    m = _UNIT_PART_RE.fullmatch(p.strip())
+    if not m or m.group(1).lower() not in _UNIT_WORDS:
+      return False
+  return True
 
 
 def _squash(s: str) -> str:
-  return re.sub(r"[\s_\-./+]", "", s.lower())
+  return re.sub(r"[\s_\-./+]", "", s.lower().replace("×", "x"))
 
 
 def designation_like(value: str) -> bool:
@@ -505,6 +908,8 @@ def designation_like(value: str) -> bool:
     return False
   if _SIMPLE_ID_RE.fullmatch(v):
     return False  # Z1, S01, P-12, W02: row keys and scenario ids, not designations
+  if unit_expression(v):
+    return False
   if _PATTERN_RE.fullmatch(v) or _CLASS_RE.fullmatch(v):
     return True
   if " " in v or not re.search(r"[A-Za-z]", v):
@@ -713,7 +1118,12 @@ def as_number(value: Any) -> float | None:
   try:
     return float(s)
   except ValueError:
-    return None
+    pass
+  # trade and nominal sizes are written as fractions: 1/2, 1-1/4, 2 1/2
+  m = re.fullmatch(r"(?:(\d+)[ -])?(\d+)/(\d+)", s)
+  if m and int(m.group(3)):
+    return int(m.group(1) or 0) + int(m.group(2)) / int(m.group(3))
+  return None
 
 
 def table_rows(kind: str, data: bytes, limit: int = 5000) -> list[tuple[str, list[list[Any]]]]:
@@ -735,6 +1145,28 @@ def table_rows(kind: str, data: bytes, limit: int = 5000) -> list[tuple[str, lis
     rows = [r for r in list(csv.reader(io.StringIO(data.decode("utf-8", "replace"))))[:limit] if any(c.strip() for c in r)]
     out.append(("", rows))
   return out
+
+
+_KEY_HEADER_RE = re.compile(r"(^|[\s_\-.#])(id|key|tag|mark|no|number|code|ref|label)\.?$")
+
+
+def _key_header(header: str) -> bool:
+  """The first column's header names a row key (`zone_id`, `Mark`, `Ref.`), so repeats in it are suspect."""
+  return bool(_KEY_HEADER_RE.search(header.strip().lower()))
+
+
+def _long_format(body: list[list[Any]]) -> bool:
+  """One row per key x scenario: another column with few distinct values makes every (key, value) pair unique."""
+  keys = [str(r[0]).strip() if r and r[0] is not None else "" for r in body]
+  width = max((len(r) for r in body), default=0)
+  for j in range(1, width):
+    vals = [str(r[j]).strip() if j < len(r) and r[j] is not None else "" for r in body]
+    distinct = set(vals)
+    if "" in distinct or not 2 <= len(distinct) <= max(2, len(body) // 2):
+      continue
+    if len(set(zip(keys, vals))) == len(body):
+      return True
+  return False
 
 
 def _is_key_value(header: list[str], rows: list[list[Any]]) -> bool:
@@ -771,7 +1203,7 @@ def value_issues(report: Report, limit: int = 10) -> list[str]:
         if bad and len(bad) * 4 >= len(vals):
           found.append(f"{VALUES}: {name}: column `{header[j]}` names a unit but holds text in {len(bad)} of {len(vals)} cells (e.g. {bad[:3]}); write one number per cell in that unit")
     keys = [str(cell(r, 0)).strip() for r in body if filled(cell(r, 0))]
-    if len(keys) >= 3 and sum(_looks_like_id(k) for k in keys) * 2 >= len(keys):
+    if len(keys) >= 3 and _key_header(header[0] if header else "") and sum(_looks_like_id(k) for k in keys) * 2 >= len(keys) and not _long_format(body):
       seen, dup = set(), []
       for k in keys:
         if k in seen and k not in dup:

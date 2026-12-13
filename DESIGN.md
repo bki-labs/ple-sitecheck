@@ -470,7 +470,7 @@ The switches, all off unless set (A stays unchanged):
 | Switch (env) | Default | What it does | Targets |
 |---|---|---|---|
 | `PROVENANCE_CHECK=1` | off | At verify time the harness collects the designation-like cell strings of every tabular deliverable (xlsx, csv, docx tables, DXF text; row-key and identifier columns skipped), builds a token corpus from the project's input files once (same parsers, plain and separator-squashed tokens), and reports the strings found in no document as `UNSOURCED` issues, which start a repair round (bounded by `MAX_REPAIRS`; each token flagged once). One working rule in the opening announces the check. Knows no values, only whether a string the model wrote exists in the inputs. | invented catalogue combinations, constants from memory |
-| `FINISH_GATE=1` (+ `FINISH_GATE_PASSES` 2, `FINISH_GATE_TURN_FRACTION` 0.5, `FINISH_GATE_MINUTES` 45) | off | A tool-free answer with under half the turns used and over 45 minutes left gets a second-pass prompt with the substance report (data rows per sheet, characters per text, pages per PDF, entities per DXF layer, thinnest first) and the budget left; up to 2 passes, each only if the model did tool work since the previous one. Comes after the repair rounds and the review round. | early finish, thin deliverables |
+| `FINISH_GATE=1` (+ `FINISH_GATE_PASSES` 2, `FINISH_GATE_TURN_FRACTION` 0.75, `FINISH_GATE_MINUTES` 45) | off | A tool-free answer with under half the turns used and over 45 minutes left gets a second-pass prompt with the substance report (data rows per sheet, characters per text, pages per PDF, entities per DXF layer, thinnest first) and the budget left; up to 2 passes, each only if the model did tool work since the previous one. Comes after the repair rounds and the review round. | early finish, thin deliverables |
 | `IO_HELPERS=1` (+ `ERROR_STREAK` 3, `HELPER_PATH`) | off | `ple_io.py` (DXF entities with coordinates by layer, IFC entities with placement and property sets, workbook rows, PDF text and tables by page, DOCX, CSV, grep across formats; CLI and importable) is written into the task container before the first turn and its commands listed in the opening. Three consecutive failing bash calls append a hint to look the API up or use the helper. | API trial and error, geometry never extracted |
 
 Regressions: `tests/test_units.py` 12-14 (designation filter, corpus lookup,
@@ -527,3 +527,129 @@ variant C's three switches plus `IO_WRITERS=1 DXF_LAYER_CHECK=1 VALUE_CHECK=1
 READBACK=1`), so C against D isolates the D switches. Compare score, turns
 spent on writes versus guesses (tracebacks per run), `values:` and `readback:`
 log lines, and the grader's format findings.
+
+## Verifier audit against real runs (2026-11-19, re-applied 2026-12-01)
+
+Reading the logs of the first runs with the variant C/D switches on showed that
+the checks themselves misfired, so each was corrected against what the model
+actually wrote:
+
+- The finish gate never opened: the review round ends past half of the turn
+  budget, and the gate needed `turn < 0.5 x MAX_TURNS`. Default is now 0.75.
+- `PROVENANCE_CHECK` reported unit strings (`USD/sf`, `in^2`, `kips/ft`) as
+  unsourced designations. `verify.unit_expression()` excludes them, and
+  `unit`/`units`/`equation`/`formula`/`expression` columns are not scanned. A
+  multiplication sign in a designation squashes like `x`.
+- `VALUE_CHECK` reported duplicate row keys in long-format tables (one row per
+  member x scenario) and under first columns that hold no key (a `document`
+  column). Duplicates are now reported only under a key-named first column
+  (`*id`, `key`, `tag`, `mark`, `no`, `number`, `code`, `ref`, `label`) and not
+  when another column makes every (key, value) pair unique.
+
+A verifier in the loop has to be audited against the model's outputs like any
+other component: a false finding costs a repair round on nothing.
+
+## 14. Variant E: what the first N=3 runs lost to the loop itself, and the switches for it (2026-12-02)
+
+Source: 12 free-route runs (2 tasks x variants A, D x 3 repeats, small open-weight model, open-weight judge; scores are
+for internal comparison only). Read run by run from the harness log, the trajectory and the grader's own metrics.
+
+| what ended the run or zeroed the score | runs | where it shows |
+|:--|:-:|:--|
+| turn budget used up with 70-85% of the task's time unused | 5 of 12 | `done after ... 160/172 turns` at 50-100 min of a 360 min task; no verify pass ever ran in 2 of them |
+| archive never packed although its member files were on disk (one run wrote them into a mistyped sibling folder) | 2 of 12 | placeholder zip, score 0 |
+| tool-free reply that only announces the next step, taken as a final answer until the nudges ran out | 1 of 12 (and the last message of 4 more) | ended at turn 51 of 160 with 273 min left, placeholder zip, score 0 |
+| a tabular member without the header row the brief names (or with a column missing, so every value sits one column off) | 2 of 12 | the grader read 0 rows / precision under its floor; the harness reported `sheet * missing`, which told the model nothing |
+| register cites codes from memory instead of the project's documents | 4 of 4 graded packages of that task | hard-requirement recall 0.04-0.12, so the hard gate never opens |
+| cost objective worse than the brief's naive baseline | 4 of 4 | not addressed here |
+
+The first four are losses of the loop, not of the engineering, and none needs task knowledge to fix:
+
+- **Fixed unconditionally (bugs).** A header row named without a sheet name (the checklist's sheet `*`) was looked up
+  as a sheet called `*`. Now any sheet may carry it; a workbook where none does gets a finding that says what a
+  by-name reader will see. The same column list is read for CSV members (the phrase before the code fence may wrap
+  one line) and the CSV header is checked. `compose_final` no longer stacks a second harness block on the first.
+- `ARCHIVE_SALVAGE=1`. When a zip deliverable is missing (or is our own placeholder) the harness looks for the
+  members the brief lists, by file name, under the archive's folder, the workspace and `/tmp` (the copy next to the
+  archive first, then the newest), and packs them at the zip root. Without a member list it packs the files next to
+  the archive. A real archive is never touched, the final message says the harness did the packing, and the model is
+  told to re-pack after changes. Runs at the turn budget and at the end of the run, before any placeholder.
+- `STALL_NUDGE=1`. A short tool-free reply whose closing sentence announces work ("Let me ...:", "Now I'll ...") is
+  sent back with "you called no tool" instead of being verified as a final answer (at most `STALL_MAX=3` in a row).
+  The "deliverables missing" nudges no longer run out while tool calls happen between them (hard cap 6 x
+  `MAX_CONTINUES`).
+- `TURN_EXTEND_ROUNDS=2`, `TURN_EXTEND_TURNS=40`. At the turn budget the harness verifies (and salvages); if findings
+  are open, or at least `TURN_EXTEND_TIME_SHARE=0.5` of the task's time is unused, it grants 40 more turns with the
+  findings and an order of work (files on disk first). Cost: up to +50% turns on the tasks that hit the budget; a
+  task that finishes on its own is unaffected.
+
+Variant E = variant A + these three switches (`EENV` in `scripts/cs_run.sh` and `scripts/final_run.sh`). Tests:
+`tests/test_units.py` (header rows, the salvage script run for real in a temp folder, extension and stall rules) and
+smoke scenario 11.
+
+Not fixed here, and the larger part of the remaining gap on register-scored tasks: the register must trace each
+requirement to the project document and clause that states it. PROVENANCE_CHECK looks at designations only; a
+document-name check on `document`/`source` columns against the workspace's file names is the next candidate.
+
+## 15. Round 4: libraries the task container lacks, and the switches for it (2026-12-10)
+
+What round 1 showed (GLM-5.2, variant E): `data-center-site-model` scored 0 with `EXTRACTION_FAILED`. The task
+container has no BIM library, so the model typed the IFC as STEP text. The file parsed, and the verifier of that
+round answered "1 ok". Read offline with ifcopenshell, the same file has 55 schema violations (property sets with
+their attributes in the wrong positions, invalid GlobalIds); the task's own example file has none. Geometry was not
+the problem: all 7 shaped products of that file extract cleanly.
+
+Two switches, both off unless set, both general (no task content, no branch on the task):
+
+- `TOOLBOX_PY=1` (`toolbox.py`, the `toolbox_py` tool in `engine.py`). The serve container already holds
+  ifcopenshell, ezdxf, pymupdf, openpyxl and python-docx for the harness's own parsers. The tool runs a script the
+  model wrote with that interpreter in a scratch directory: `inputs` are read from the task container over the
+  protocol and copied in, `outputs` are copied back after exit code 0, and only under the task's output folder (the
+  common folder of the checklist's deliverable paths, or the workdir). A path that leaves that folder (`..`, a
+  symlink, an absolute path elsewhere) is refused. Limits per run: `TOOLBOX_TIMEOUT_SEC` 120 (up to
+  `TOOLBOX_MAX_TIMEOUT_SEC` 600), `TOOLBOX_MEM_MB` 2048, `TOOLBOX_FILE_MB` 64 per file, `TOOLBOX_DIR_MB` 300 for
+  the directory, `TOOLBOX_OUTPUT_CHARS` 12000 of output; the child has its own process group (killed at the limit
+  and on cancel) and an environment without the harness's settings and keys. The opening message lists the
+  libraries and names the ones the tooling probe found missing in the task container.
+- `IFC_GEOM_CHECK=1` (`verify.py`, `ifc_geometry` and `geometry_findings`). An IFC deliverable is written to a
+  file and, in a child process, opened with `ifcopenshell.open`, validated with `ifcopenshell.validate` (schema,
+  without EXPRESS rules) and up to `IFC_GEOM_PRODUCTS` 150 products go through `ifcopenshell.geom.create_shape`
+  within `IFC_GEOM_SECONDS` 40. Findings: `SCHEMA` (violations, with examples), `GEOMETRY` (no product carries a
+  shape, or the kernel fails on some), `CORRUPT` (does not open). They take a repair round like any other finding.
+  A check that does not finish (time limit, kernel crash) is logged and is not a finding.
+
+Limits of this change, known before any paid run: the toolbox runs in the serve container (2 CPUs, 4 GB, 1 GB of
+`/tmp`), so heavy scripts belong in the task container; the child is not a security sandbox (same user as the
+harness, it can read the harness's files); the library versions are the serve container's (ifcopenshell 0.9.0),
+which may differ from a version a brief names for the task container.
+
+## 16. Round 4: hard gates measured before the finish, and the switch for it (2026-12-10)
+
+What round 1 showed: both `data-hall-mep-routing` tasks scored 0 with a valid file. The grader's gates failed
+(26,102 and 52,262 hard clashes; rows without service; coverage 0.0). By the 12-10 diagnosis of those runs the model answered that it was done without counting its own
+clashes or served rows: the harness verified the file's shape, nobody measured the constraints the brief calls
+"checked mechanically". By the same diagnosis ten dev tasks score `0.4 p + 0.6 G O'`, where one
+failed gate G removes more than half of the score.
+
+One switch, off unless set, general (the harness knows no constraint of any task):
+
+- `SELF_CHECK=1` (`selfcheck.py`; `SiteHooks.on_final`, `on_budget`, `after_tools` in `harness.py`). The opening
+  message tells the model to keep a self-check file, `SELF_CHECK_PATH` (default `/tmp/harness_selfcheck.json`,
+  outside every deliverable folder): one row per hard constraint of the brief with `constraint`, `measured`,
+  `limit`, `pass` and `how`, written by a script of its own that measures the delivered files (a script
+  deliverable is run the way the brief says the grader runs it; for geometry, pairwise intersections and served
+  share). When the model answers without a tool call and the deliverables exist and parse, the harness reads the
+  file and refuses the finish while it is missing, not JSON, empty without a `no_hard_constraints` reason, has a
+  row that is not met or not measured, or is older than a deliverable (one `stat` call). At most
+  `SELF_CHECK_ROUNDS` (3) refusals per task; after that the run finishes with what there is and the log line
+  `selfcheck at the end: ...` records the state. Not within the last `SELF_CHECK_MIN_MINUTES` (15) of the task.
+  At the turn budget an unmet row counts as an open finding for the extension rule. The self-check file is the
+  model's own claim: the harness does not put it into the final message.
+- The format gate (`selfcheck.format_finding`, on with the same switch): a data deliverable (`.ifc`, `.csv`,
+  `.json`, `.xlsx`, ...) whose bytes are Python source, or that does not start as its format does (STEP header, PDF,
+  PNG, zip container), is `CORRUPT`, which blocks the finish like a missing file. Script, text and unknown formats
+  are left alone.
+
+Known limits before any paid run: the harness cannot tell a measured value from an invented one, it only makes the
+measurement a required step and repeats the model's own failing rows back to it; a task without hard constraints
+costs one extra turn (the file with the reason); the rounds add model turns to every task.

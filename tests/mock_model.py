@@ -102,6 +102,22 @@ SUMMARY_FINAL = """- Deliverables: output/report.md (narrative and basis); outpu
 - Open items: none."""
 
 
+# SELF_CHECK: the mock first writes a self-check with one unmet row, then, told so, one with every row met
+SELF_CHECK_PATH = os.environ.get("SELF_CHECK_PATH", "/tmp/harness_selfcheck.json")
+SELF_CHECK_WRITE = """python3 - <<'PY'
+import json
+rows = [{"constraint": "schedule total equals the sum of the load cases", "measured": 61.5, "limit": "== 61.5", "pass": True, "how": "re-summed loads.csv"},
+        {"constraint": "every load case has a row", "measured": __MEASURED__, "limit": "== 4", "pass": __PASS__, "how": "counted rows of sheet Schedule"}]
+json.dump({"checks": rows}, open("__PATH__", "w"))
+print("self-check written")
+PY"""
+
+
+def self_check(passing: bool) -> dict:
+  command = SELF_CHECK_WRITE.replace("__PATH__", SELF_CHECK_PATH).replace("__MEASURED__", "4" if passing else "3").replace("__PASS__", "True" if passing else "False")
+  return tool_call("bash", {"command": command, "timeout_sec": 60})
+
+
 def tool_call(name: str, args: dict) -> dict:
   return {"name": name, "arguments": json.dumps(args)}
 
@@ -110,7 +126,15 @@ def wd(text: str) -> str:
   return text.replace("__WD__", WORKDIR)
 
 
-def scenario(messages: list[dict]) -> tuple[str, list[dict], str]:
+TOOLBOX_CODE = (
+    "import csv, ifcopenshell" + chr(10)
+    + "rows = list(csv.DictReader(open('loads.csv')))" + chr(10)
+    + "open('toolbox_note.txt', 'w').write('%d load cases read with ifcopenshell %s at hand' % (len(rows), ifcopenshell.version))" + chr(10)
+    + "print('note written', len(rows))" + chr(10)
+)
+
+
+def scenario(messages: list[dict], tools: tuple[str, ...] = ()) -> tuple[str, list[dict], str]:
   """Returns (text, tool_calls, finish_reason) for the request's messages."""
   system = next((m.get("content") or "" for m in messages if m.get("role") == "system"), "")
   if "checklist" in system.lower() and "JSON" in system:
@@ -125,6 +149,8 @@ def scenario(messages: list[dict]) -> tuple[str, list[dict], str]:
       return wd(SUMMARY_FINAL), [], "stop"
     if "Stop working now" in last_text:
       return "Cut short. " + wd(SUMMARY_FINAL), [], "stop"
+    if "(self-check round" in last_text:
+      return "", [self_check(passing="NOT met" in last_text)], "tool_calls"
     if "Make a second pass now" in last_text:
       return "", [tool_call("bash", {"command": "ls -la output; python3 /tmp/ple_io.py info output/schedule.xlsx", "timeout_sec": 60})], "tool_calls"
     if "opened your deliverables" in last_text:
@@ -142,7 +168,10 @@ def scenario(messages: list[dict]) -> tuple[str, list[dict], str]:
       calls.append(tool_call("read_file", {"path": "inputs/spec.pdf"}))
     return "Let me look at the workspace first.", calls, "tool_calls"
   if k == 1:
-    return "", [tool_call("bash", {"command": WRITE_FIRST, "timeout_sec": 60})], "tool_calls"
+    calls = [tool_call("bash", {"command": WRITE_FIRST, "timeout_sec": 60})]
+    if "toolbox_py" in tools:  # TOOLBOX_PY: one run outside the container, its output copied to the output folder
+      calls.append(tool_call("toolbox_py", {"code": TOOLBOX_CODE, "inputs": ["inputs/loads.csv"], "outputs": ["toolbox_note.txt"]}))
+    return "", calls, "tool_calls"
   if k == 2:
     return SUMMARY_1, [], "stop"
   if last.get("role") == "tool":
@@ -189,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
       return
     if SLOW_SEC and not any("checklist" in (m.get("content") or "").lower() for m in messages if m.get("role") == "system"):
       time.sleep(SLOW_SEC)
-    text, calls, finish = scenario(messages)
+    text, calls, finish = scenario(messages, tuple((t.get("function") or {}).get("name") or "" for t in body.get("tools") or []))
     model = body.get("model", "mock")
     usage = usage_for(messages, text + json.dumps(calls))
     now = int(time.time())
