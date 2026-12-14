@@ -1,7 +1,7 @@
 # ple-sitecheck: the engineering lost the points; checking like the grader won some back
 
 - Repo: https://github.com/bki-labs/ple-sitecheck
-- Commit: <public SHA> (harness h7e, the version that produced run R1 and the committed `artifacts/`)
+- Commit: 1630f69b9ca19c9c5dbc49de83107aaf906e98c5 (harness h7e, the version that produced run R1 and the committed `artifacts/`)
 - model_api: google-cloud/glm-5.2 (agent and local judge, through the competition model proxy)
 - Dev score (29 tasks, one attempt each, run R1): **0.239** | $3.55 per task | median 44 min per task
 
