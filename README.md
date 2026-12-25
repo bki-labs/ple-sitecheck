@@ -93,8 +93,8 @@ model, set `model_api: openai-compatible/<name>` and `model_base_url` in
 
 | Model | Dev-set score | $/task | Notes |
 |---|---|---|---|
-| `google-cloud/glm-5.2` (submitted) | 0.239 (29 tasks, one attempt each) | 3.55 | run R1, local judge GLM-5.2 |
-| second model | TBD | TBD | cross-model check |
+| `google-cloud/claude-opus-5-5` (submitted, harness h12) | not measured | not measured | no dev run on this model |
+| `google-cloud/glm-5.2` (harness h7e, commit `1630f69`) | 0.239 (29 tasks, one attempt each) | 3.55 | run R1, local judge GLM-5.2 |
 
 Scores come from the kit's `eval/run.py` on the public dev set with GLM-5.2
 as the local judge (the official judge is Claude Opus 5.5); the organisers
@@ -102,21 +102,20 @@ re-score the artifacts with the official judge.
 
 The committed `artifacts/` folder holds only what `eval/run.py` exported
 (deliverables, final messages, trajectories, `manifest.json`). It was produced
-by the harness in this commit, with this `submission.yaml`: run R1 on
+by an earlier version, harness h7e (commit `1630f69`) on GLM-5.2: run R1 on
 8-10 December 2026 (25 tasks; one grading retried with `eval/run.py
 --regrade`) plus a run of the 4 tasks whose task images had not finished
 building during R1. `writeup/results_real.csv` lists every graded trial.
 
-## Branch `h9`
+## Harness h12 (this commit)
 
-This branch holds harness h9, an experimental version. The entry is commit
-`1630f69` on `main` (harness h7e): the `artifacts/` here and the 0.239 dev
-score come from that commit, not from h9. h9 has no official-kit run.
-
-h9 adds draft gates at 25%, 50% and 75% of the budget, zip-member checks and
-re-packing, a gate on untouched starter files, repeated method rules from the
-brief, and compaction at 100k tokens (was 200k). Each fix
-has a switch in `submission.yaml`; `"0"` turns it off.
+h12 is h7e plus the changes made after run R1: IFC schema and clash checks, a
+script re-run at verify, a self-check gate on the brief's hard constraints,
+draft gates at 25%, 50% and 75% of the budget, zip-member checks and
+re-packing, a gate on untouched starter files, and repeated method rules from
+the brief. Each has a switch in `submission.yaml`; `"0"` turns it off. h12
+passes `kit check --cancel-test` with a local simulator of the Opus 5.5 API
+rules (`scripts/opus_mock.py`); it has not run on the real model.
 
 ## Changes in 0.2.0
 
@@ -128,13 +127,11 @@ has a switch in `submission.yaml`; `"0"` turns it off.
 - Verify: the CRLF DXF parser fix; provenance, value-sanity, readback and
   layer-by-entities checks as switches (variants C and D, DESIGN.md
   sections 12-13; off in this `submission.yaml`).
-- `submission.yaml` declares `google-cloud/glm-5.2`.
 - Dev-set `artifacts/`, write-up results and scripts added.
 
-Changes made after run R1 (IFC schema and clash checks, a self-check gate,
-a script re-run at verify) are not in the submitted commit. A full re-run with
-them stopped after 15 of 29 tasks when the compute credit ran out, so they have
-no full dev-set score. The write-up reports the partial results.
+A full re-run with some of the post-R1 changes stopped after 15 of 29 tasks
+when the compute credit ran out, so they have no full dev-set score. The
+write-up reports the partial results.
 
 ## Data terms
 
