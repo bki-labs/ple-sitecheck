@@ -115,11 +115,8 @@ score come from that commit, not from h9. h9 has no official-kit run.
 
 h9 adds draft gates at 25%, 50% and 75% of the budget, zip-member checks and
 re-packing, a gate on untouched starter files, repeated method rules from the
-brief, and compaction at 100k tokens (was 200k). In a local, unofficial
-comparison with h8 (h7e plus a starter-file check; 8 dev tasks, 3 passes,
-nemotron as agent and judge, no Docker) the mean was 0.195 against 0.166; most
-of that gap comes from one noisy task. Each fix has a switch in
-`submission.yaml`; `"0"` turns it off.
+brief, and compaction at 100k tokens (was 200k). Each fix
+has a switch in `submission.yaml`; `"0"` turns it off.
 
 ## Changes in 0.2.0
 
