@@ -34,7 +34,8 @@ Per task:
 Switches (submission.yaml `env`): CHECKLIST_LLM, ENG_REVIEW, MAX_REPAIRS,
 TRIAGE, FIRST_DRAFT_TURN, MAX_TURNS, REASONING_EFFORT, COMPACT_AT_TOKENS,
 CONTEXT_BUDGET_TOKENS, PLACEHOLDER_DELIVERABLES, and the engine's RETRY_*
-and MIN_CALL_INTERVAL_SEC.
+and MIN_CALL_INTERVAL_SEC; TOOLBOX_PY and IFC_GEOM_CHECK (toolbox.py);
+SELF_CHECK and SELF_CHECK_ROUNDS (selfcheck.py).
 
 A run never ends early because the endpoint is rate limited or down: the
 engine waits within the task's time budget. If the loop still ends without
@@ -54,7 +55,9 @@ from typing import Any
 
 import checklist as checklist_mod
 import engine
+import selfcheck
 import taskbridge
+import toolbox
 import triage
 import verify
 
@@ -159,6 +162,40 @@ TURN_EXTEND_MAX = int(os.environ.get("TURN_EXTEND_MAX", str(2 * TURN_EXTEND_TURN
 TURN_EXTEND_MIN_SHARE = float(os.environ.get("TURN_EXTEND_MIN_SHARE", "0.15"))
 verify.LAYER_ENTITIES = DXF_LAYER_CHECK
 verify.THIN_CHECK = THIN_CHECK
+# Round 4 switches (off unless set; DESIGN.md section 15):
+#   TOOLBOX_PY: the `toolbox_py` tool runs model-written Python in the serve container's interpreter (ifcopenshell,
+#     ezdxf, pymupdf, ...), in a scratch directory with time, memory and output limits; inputs are copied in from the
+#     task container, outputs are copied back only under the task's output folder (toolbox.py).
+#   IFC_GEOM_CHECK: an IFC deliverable is opened from disk and its solids are extracted in a child process; a file
+#     the geometry kernel cannot read comes back as a finding instead of "ok".
+#   SELF_CHECK: the model keeps a self-check file (one row per hard constraint of the brief: measured value, limit,
+#     pass) computed by its own script on the delivered files; a finish is refused while the file is missing, a row is
+#     not met, or a deliverable is newer than the file, SELF_CHECK_ROUNDS times at most (selfcheck.py). With it, a
+#     data deliverable that holds a script or the wrong format is CORRUPT (the format gate).
+TOOLBOX_PY = toolbox.ENABLED
+SELF_CHECK = selfcheck.ENABLED
+# ORACLE_USE: a task that ships oracle_client.py (the grader's own checker, a metered call budget, graded on the best
+#   checked model) gets a rule to use it, and the finish is refused ORACLE_NUDGES times while it was never called.
+ORACLE_USE = os.environ.get("ORACLE_USE", "1") == "1"
+ORACLE_NUDGES = int(os.environ.get("ORACLE_NUDGES", "2"))
+ORACLE_RULE = (
+    "- Official verifier: this task ships `{path}`, the grader's own checker with a fixed call budget (its docstring"
+    " gives the count). The grade is the BEST model among every checked one plus your final file, so a check never"
+    " hurts. As soon as a first complete deliverable exists, run `python3 {path} <deliverable path>`, read the verdict"
+    " and the failing items, fix them, and check again. Spend calls on fixing the hard gates first and keep 2-3 calls"
+    " for the last version. Do not finish without a checked version, nor while the last verdict names a failing item"
+    " you can still fix."
+)
+ORACLE_PROMPT = (
+    "[harness: you have not called the official verifier `{path}` yet. It is the grader's own check, and the best"
+    " checked model counts toward your grade. Run `python3 {path} <deliverable path>` now, read the verdict, fix every"
+    " failing item it names, check again, then finish.]"
+)
+verify.FORMAT_GATE = SELF_CHECK
+IFC_GEOM_CHECK = os.environ.get("IFC_GEOM_CHECK", "0") == "1"
+verify.IFC_GEOM = IFC_GEOM_CHECK
+# CLASH_CHECK: overlapping solids are a verify finding when the brief asks for a clash-free model (verify.py)
+CLASH_CHECK = os.environ.get("CLASH_CHECK", "1") == "1"
 
 SYSTEM = """You are a senior engineer (civil/structural/mechanical/electrical as the task needs) with site experience, \
 working on one engineering task inside a Linux container. Your tools act inside that container: bash (starts in \
@@ -437,12 +474,21 @@ class SiteHooks(engine.Hooks):
     self.gates = 0
     # THIN_CHECK: the files already reported as thin (each is reported once)
     self.flagged_thin: set[str] = set()
+    # SELF_CHECK: rounds the finish was refused, and the state last read (ok, missing, invalid, empty, failing, stale)
+    self.sc_rounds = 0
+    self.sc_state = ""
+    # ORACLE_USE: the verifier client of the task (set by run), calls seen, finish refusals
+    self.oracle = ""
+    self.oracle_calls = 0
+    self.oracle_nudges = 0
 
   def on_tool(self, name: str, args: dict[str, Any], result: str) -> None:
     self.tools_since_gate += 1
     self.tools_since_continue += 1
     self.stalls = 0
-    if name == "bash":
+    if self.oracle and name in ("bash", "toolbox_py") and "oracle_client" in str(args):
+      self.oracle_calls += 1
+    if name in ("bash", "toolbox_py"):
       head = (result or "")[:40]
       failed = (head.startswith("exit code") and not head.startswith("exit code 0")) or "Traceback (most recent call last)" in (result or "")
       self.err_streak = self.err_streak + 1 if failed else 0
@@ -501,6 +547,23 @@ class SiteHooks(engine.Hooks):
       return VERIFY_FEEDBACK.format(
           ok=ok, issues="\n".join(f"- {i}" for i in report.issues[:12])
       ) + self._rules()
+    if self.oracle and not self.oracle_calls and not blocking and self.oracle_nudges < ORACLE_NUDGES:
+      self.oracle_nudges += 1
+      await self.session.log(f"oracle: finish refused {self.oracle_nudges}/{ORACLE_NUDGES} at turn {turn}: never called")
+      return ORACLE_PROMPT.format(path=self.oracle)
+    if SELF_CHECK and not blocking and self.sc_rounds < selfcheck.ROUNDS and self._time_for_selfcheck():
+      state, lines, rows = await self._selfcheck()
+      if state not in ("ok", "unread"):
+        self.sc_rounds += 1
+        await self.session.log(
+            f"selfcheck: round {self.sc_rounds}/{selfcheck.ROUNDS} at turn {turn}: {state}"
+            + (": " + "; ".join(lines)[:500] if lines else "")
+        )
+        return selfcheck.prompt(state, lines, self.sc_rounds, selfcheck.ROUNDS, self.cl.requirements)
+      if state == "ok":
+        await self.session.log(
+            f"selfcheck: {rows} check(s), all met" if rows else f"selfcheck: {'; '.join(lines)[:300]}"
+        )
     if ENG_REVIEW and not self.reviewed and self._time_for_review():
       self.reviewed = True
       readback = self._readback(report)
@@ -561,7 +624,7 @@ class SiteHooks(engine.Hooks):
     if not label:
       return ""
     try:
-      report = await verify.verify(self.session, self.cl)
+      report = await verify.verify(self.session, self.cl, quick=True)
       if ARCHIVE_REPACK:
         await verify.archive_state(self.session, self.cl, report)
     except taskbridge.TaskError as exc:
@@ -588,6 +651,34 @@ class SiteHooks(engine.Hooks):
     if open_:
       return DRAFT_GATE_OPEN.format(label=label, issues="\n".join(f"- {i}" for i in open_[:10]), other=other, rules=rules)
     return DRAFT_GATE_OK.format(label=label, other=other, rules=rules)
+
+  async def _selfcheck(self) -> tuple[str, list[str], int]:
+    """SELF_CHECK: reads the model's self-check file; (state, detail lines, rows). `unread` when it cannot be read."""
+    import base64  # pylint: disable=g-import-not-at-top
+
+    try:
+      res = await self.session.read_result(selfcheck.PATH)
+    except taskbridge.TaskError:
+      self.sc_state = "unread"
+      return "unread", [], 0
+    data = None
+    if res.get("ok") and int(res.get("size") or 0) > 0 and not res.get("truncated"):
+      data = base64.b64decode(res.get("content_b64") or "")
+    newer: list[str] = []
+    paths = [d.path for d in self.cl.deliverables if d.kind != "dir" and not d.path.endswith("/")]
+    if data is not None and paths:
+      try:
+        out = await self.session.exec(selfcheck.stat_command([selfcheck.PATH] + paths), timeout_sec=30)
+        newer = selfcheck.stale(str(out.get("output") or ""), selfcheck.PATH, paths)
+      except taskbridge.TaskError:
+        newer = []
+    state, lines, rows = selfcheck.assess(data, newer)
+    self.sc_state = state
+    return state, lines, rows
+
+  def _time_for_selfcheck(self) -> bool:
+    left = self.session.time_left()
+    return left is None or left > selfcheck.MIN_MINUTES * 60
 
   def _readback(self, report: verify.Report) -> str:
     """READBACK: the model's own numbers in front of the review and second-pass prompts."""
@@ -657,6 +748,10 @@ class SiteHooks(engine.Hooks):
       return 0, None
     share = (left / self.total_time) if left is not None and self.total_time else None
     open_issues = [i for i in report.issues if not i.startswith(verify.UNSOURCED)]
+    if SELF_CHECK and not blocking:
+      state, lines, _ = await self._selfcheck()
+      if state == "failing":  # the model's own measurement says a hard constraint is not met: worth the extension
+        open_issues += [f"self-check `{selfcheck.PATH}`, hard constraint: {l}" for l in lines[:6]]
     floor = TURN_EXTEND_MIN_SHARE if TURN_EXTEND_PROPORTIONAL else TURN_EXTEND_TIME_SHARE
     if not open_issues and (share is None or share < floor):
       return 0, None
@@ -726,6 +821,8 @@ class SiteHooks(engine.Hooks):
           "[harness: by now a first complete version of every deliverable should exist on disk at: "
           + ", ".join(d.path for d in self.cl.deliverables[:6])
           + ". If not, write it next, then keep improving it.]"
+          + (f"\n[harness: then run your self-check script so `{selfcheck.PATH}` holds the measured value of every"
+             " hard constraint of the brief for these files.]" if SELF_CHECK else "")
       )
     if not self.nudged_wrap and left is not None and left < WRAP_UP_MINUTES * 60:
       self.nudged_wrap = True
@@ -846,13 +943,14 @@ async def solve(session: taskbridge.Session) -> str:
   session.final_message = "The run ended before any summary was written."
   cl = checklist_mod.extract(session.instruction, session.workdir)
 
-  brief, inventory = "", ""
+  brief, inventory, tooling = "", "", ""
   files: list[str] = []
   listing: list[tuple[int, str]] = []  # (size, path) of every workspace file, for the provenance corpus
   if TRIAGE:
     try:
       inv = await triage.inventory(session, cl)
       brief, inventory = inv["brief"], inv["inventory"]
+      tooling = str(inv.get("tooling") or "")
       listing = list(inv.get("files") or [])
       files = [p for _, p in listing]
       if brief:
@@ -875,6 +973,9 @@ async def solve(session: taskbridge.Session) -> str:
     )
     added = checklist_mod.merge_model(cl, text) if text else 0
     how = f", refined by the model (+{added})" if text else ""
+  verify.CLASH_CHECK = CLASH_CHECK and IFC_GEOM_CHECK and "clash" in (session.instruction + brief).lower()
+  if verify.CLASH_CHECK:
+    await session.log("verify: clash check on (the brief asks for a clash-free model)")
   dropped = drop_brief_files(cl, files)
   if dropped:
     await session.log(f"checklist: {dropped} brief file(s) of the workspace are inputs, not deliverables")
@@ -922,16 +1023,30 @@ async def solve(session: taskbridge.Session) -> str:
     context += f"\n- Total time for this task: about {int(left // 60)} minutes."
   if PROVENANCE_CHECK:
     context += PROVENANCE_RULE
+  if SELF_CHECK:
+    context += "\n" + selfcheck.rules()
   if notes_path:
     context += "\n" + NOTES_RULES.format(notes=notes_path, sweep=READ_SWEEP_TURNS)
   if IO_HELPERS and await install_helper(session):
     context += "\n" + helper_rules()
+  box = None
+  if TOOLBOX_PY:
+    box = toolbox.Toolbox(session, toolbox.output_root([d.path for d in cl.deliverables], session.workdir), session.workdir)
+    context += "\n" + toolbox.rules(box.root, tooling)
+    await session.log(f"toolbox: on, outputs go under {box.root}; libraries: {', '.join(toolbox.libraries())}"[:600])
+  oracle_path = next((p for p in files if p.rsplit("/", 1)[-1] == "oracle_client.py"), "") if ORACLE_USE else ""
+  if oracle_path:
+    context += "\n" + ORACLE_RULE.format(path=oracle_path)
+    await session.log(f"oracle: {oracle_path} found; rule on, finish refused while never called")
   opening = [
       {"role": "user", "content": session.instruction},
       {"role": "user", "content": context},
   ]
   hooks = SiteHooks(session, cl, notes_path, listing)
+  hooks.oracle = oracle_path
   agent = engine.Agent(session, system, opening, hooks)
+  if box:
+    agent.use_toolbox(box)
   await session.log(
       f"context: instruction {len(session.instruction)} chars, brief file {len(brief)} chars, inventory"
       f" {len(inventory)} chars, checklist {len(cl.deliverables)} deliverables, about {est_tokens} tokens"
@@ -942,6 +1057,8 @@ async def solve(session: taskbridge.Session) -> str:
     text = await agent.run()
     failure = agent.failure
   except (taskbridge.Cancelled, asyncio.CancelledError):
+    if box:
+      box.close()
     raise
   except taskbridge.TaskError as exc:
     # the task container stopped answering: nothing more can be written
@@ -964,10 +1081,24 @@ async def solve(session: taskbridge.Session) -> str:
           report = await verify.verify(session, cl)
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
+  if SELF_CHECK and not failure.startswith("task container") and (left is None or left > 4):
+    try:
+      state, lines, rows = await hooks._selfcheck()  # pylint: disable=protected-access
+      await session.log(
+          f"selfcheck at the end: {state}, {rows} check(s), {hooks.sc_rounds}/{selfcheck.ROUNDS} round(s) used"
+          + (": " + "; ".join(lines)[:400] if lines and state != "ok" else "")
+      )
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+      pass
+  if box:
+    if box.runs:
+      await session.log(f"toolbox: {box.runs} run(s), {len(box.copied)} file(s) copied to the task container")
+    box.close()
   final = compose_final(text, report, failure, hooks.assembled)
   session.final_message = final
   await session.log(
       f"done after {time.monotonic() - t0:.0f}s, {agent.turn} turns, {agent.retries} retried calls"
+      + (f", {agent.think_exhausted} turn(s) lost to reasoning at the output limit" if agent.think_exhausted else "")
       + (f", loop failure: {failure[:120]}" if failure else "")
   )
   return final

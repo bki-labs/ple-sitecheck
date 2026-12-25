@@ -12,6 +12,12 @@
 #   h9 switches (on by default in the code; "0" switches one off for an ablation): DRAFT_GATE (+ DRAFT_GATE_TURNS,
 #   DRAFT_GATE_TIME), STARTER_GATE, ZIP_MEMBERS, ARCHIVE_REPACK, CONSTRAINT_ECHO, THIN_CHECK, TURN_EXTEND_PROPORTIONAL
 #   (+ TURN_EXTEND_MAX, TURN_EXTEND_MIN_SHARE); config: COMPACT_AT_TOKENS 200000 -> 100000 with COMPACT_KEEP_OPENING
+#   round 4 switches (off unless set; DESIGN.md section 15): TOOLBOX_PY: "1" (toolbox_py tool: Python with the harness's
+#   libraries, outputs only under the task's output folder), IFC_GEOM_CHECK: "1" (IFC schema validation and solids at verify)
+#   (+ TOOLBOX_TIMEOUT_SEC, TOOLBOX_MAX_TIMEOUT_SEC, TOOLBOX_MEM_MB, TOOLBOX_FILE_MB, TOOLBOX_DIR_MB, TOOLBOX_OUTPUT_CHARS)
+#   SELF_CHECK: "1" (DESIGN.md section 16: the model's self-check file of the brief's hard constraints is read before
+#   the finish, refused while a row is unmet, SELF_CHECK_ROUNDS: "3" times at most; format gate on data deliverables)
+#   (+ SELF_CHECK_PATH, SELF_CHECK_MIN_MINUTES)
 #   local dev:   gemini/gemini-3.8-flash, gemini/gemma-4-26b-a4b-it (AI Studio key, not submittable)
 name: ple-sitecheck
 model_api: google-cloud/glm-5.2
@@ -32,6 +38,10 @@ env:
   CONSTRAINT_ECHO: "1"
   THIN_CHECK: "1"
   COMPACT_KEEP_OPENING: "1"
+  TOOLBOX_PY: "1"
+  IFC_GEOM_CHECK: "1"
+  SELF_CHECK: "1"
+  SELF_CHECK_ROUNDS: "3"
   STALL_NUDGE: "1"
   ARCHIVE_SALVAGE: "1"
   REASONING_EFFORT: "high"

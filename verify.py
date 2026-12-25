@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import os
+import shlex
 import posixpath
 import re
 import zipfile
@@ -118,6 +120,199 @@ async def snapshot_starters(session: taskbridge.Session, cl: Any) -> list[str]:
     found.append(d.path)
   return found
 
+
+# IFC_GEOM_CHECK: an IFC deliverable is also opened from disk, validated against its schema (attribute order, types,
+# required attributes, GlobalIds: what hand-typed STEP text gets wrong) and its solids are extracted with the geometry
+# kernel, all in a child process (a kernel crash must not take the harness down). Set by the harness.
+IFC_GEOM = False
+IFC_GEOM_PRODUCTS = int(os.environ.get("IFC_GEOM_PRODUCTS", "150"))
+IFC_GEOM_SECONDS = int(os.environ.get("IFC_GEOM_SECONDS", "40"))
+# CLASH_CHECK: when the brief asks for a clash-free model, solids whose bounding boxes overlap by more than
+# CLASH_TOL_M on every axis are reported (axis-aligned runs, racks and columns: the box is the solid). For a
+# script deliverable the model.ifc next to it is checked. Set by the harness.
+CLASH_CHECK = False
+CLASH_TOL_M = float(os.environ.get("CLASH_TOL_M", "0.002"))
+SCRIPT_RUN_SECONDS = int(os.environ.get("SCRIPT_RUN_SECONDS", "300"))
+CLASH = "CLASH"
+GEOMETRY = "GEOMETRY"
+SCHEMA = "SCHEMA"
+_GEOM_MARK = "IFC-GEOM-RESULT "
+_GEOM_SCRIPT = r"""
+import json, sys, time
+out = {"opened": False}
+try:
+    import ifcopenshell, ifcopenshell.geom
+    f = ifcopenshell.open(sys.argv[1])
+    out["opened"] = True
+    limit, budget = int(sys.argv[2]), float(sys.argv[3])
+    products = f.by_type("IfcProduct")
+    shaped = [p for p in products if getattr(p, "Representation", None)]
+    out.update(products=len(products), shaped=len(shaped), tried=0, failed=0, errors=[], invalid=0, violations=[])
+    try:
+        import ifcopenshell.validate
+        log = ifcopenshell.validate.json_logger()
+        try:  # EXPRESS WHERE rules (what the graders check) need pytest inside ifcopenshell; schema-only without it
+            ifcopenshell.validate.validate(f, log, express_rules=True)
+        except ImportError:
+            log = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(f, log, express_rules=False)
+        texts = [" ".join(str(s.get("message") or "").split()) for s in log.statements]
+        out["invalid"] = len(texts)
+        texts.sort(key=lambda t: "IfcGloballyUniqueId" in t)  # structural violations before id format ones
+        out["violations"] = [t[:260] for t in texts[:4]]
+    except Exception as exc:
+        out["validate_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    step = max(1, len(shaped) // max(limit, 1))
+    settings = ifcopenshell.geom.settings()
+    t0 = time.time()
+    for p in shaped[::step][:limit]:
+        if time.time() - t0 > budget:
+            out["stopped"] = True
+            break
+        out["tried"] += 1
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, p)
+            if not len(shape.geometry.verts):
+                raise ValueError("the shape has no vertices")
+        except Exception as exc:
+            out["failed"] += 1
+            if len(out["errors"]) < 3:
+                out["errors"].append(f"#{p.id()} {p.is_a()}: {type(exc).__name__}: {str(exc)[:140]}")
+    if len(sys.argv) > 4 and float(sys.argv[4]) > 0:
+        import numpy as np
+        tol = float(sys.argv[4])
+        skip = ("IfcSpace", "IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcOpeningElement", "IfcVirtualElement",
+                "IfcAnnotation", "IfcGrid", "IfcSpatialZone", "IfcExternalSpatialElement")
+        ws = ifcopenshell.geom.settings()
+        ws.set("use-world-coords", True)
+        it = ifcopenshell.geom.iterator(ws, f, include=[p for p in shaped if p.is_a() not in skip])
+        boxes = []
+        if it.initialize():
+            while time.time() - t0 < 2 * budget:
+                sh = it.get()
+                v = np.array(sh.geometry.verts).reshape(-1, 3)
+                if len(v):
+                    boxes.append((f.by_id(sh.id), v.min(0), v.max(0)))
+                if not it.next():
+                    break
+            else:
+                out["clash_stopped"] = True
+        lo = np.array([b[1] for b in boxes]).reshape(-1, 3)
+        hi = np.array([b[2] for b in boxes]).reshape(-1, 3)
+        order = np.argsort(lo[:, 0]) if len(boxes) else []
+        pairs = []
+        for k, i in enumerate(order):
+            for j in order[k + 1:]:
+                if lo[j, 0] >= hi[i, 0] - tol:
+                    break
+                ov = np.minimum(hi[i], hi[j]) - np.maximum(lo[i], lo[j])
+                if (ov > tol).all():
+                    pairs.append((float(ov.min()), i, j))
+        pairs.sort(reverse=True)
+        def name(e):
+            return f"{e.is_a()} '{getattr(e, 'Name', None) or e.GlobalId}'"
+        out["solids"] = len(boxes)
+        out["clashes"] = len(pairs)
+        from collections import Counter
+        out["clash_kinds"] = [f"{a} x {b}: {n}" for (a, b), n in Counter(
+            tuple(sorted((boxes[i][0].is_a(), boxes[j][0].is_a()))) for _, i, j in pairs).most_common(6)]
+        out["clash_examples"] = [f"{name(boxes[i][0])} x {name(boxes[j][0])} ({ov * 1000:.0f} mm)" for ov, i, j in pairs[:6]]
+except Exception as exc:
+    out["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+print("IFC-GEOM-RESULT " + json.dumps(out))
+"""
+
+
+async def ifc_geometry(data: bytes, clash: bool = False) -> dict[str, Any]:
+  """Opens IFC bytes from a file and extracts solids of up to IFC_GEOM_PRODUCTS products, in a child process.
+
+  Returns the child's counts (`opened`, `products`, `shaped`, `tried`, `failed`, `errors`, `error`), or
+  `{"skipped": why}` when the check itself did not finish (time limit, kernel crash): that is not a finding.
+  """
+  import json  # pylint: disable=g-import-not-at-top
+  import shutil  # pylint: disable=g-import-not-at-top
+  import sys  # pylint: disable=g-import-not-at-top
+  import tempfile  # pylint: disable=g-import-not-at-top
+
+  import toolbox  # pylint: disable=g-import-not-at-top
+
+  folder = tempfile.mkdtemp(prefix="ifcgeom_")
+  try:
+    path = os.path.join(folder, "model.ifc")
+    with open(path, "wb") as fh:
+      fh.write(data)
+    code, timed_out, text = await toolbox.execute(
+        [sys.executable, "-B", "-c", _GEOM_SCRIPT, path, str(IFC_GEOM_PRODUCTS), str(IFC_GEOM_SECONDS),
+         str(CLASH_TOL_M if clash else 0)],
+        folder, 3 * IFC_GEOM_SECONDS + 30,
+    )
+  except OSError as exc:
+    return {"skipped": f"could not start: {exc}"}
+  finally:
+    shutil.rmtree(folder, ignore_errors=True)
+  for line in reversed(text.splitlines()):
+    if line.startswith(_GEOM_MARK):
+      try:
+        return json.loads(line[len(_GEOM_MARK):])
+      except ValueError:
+        break
+  return {"skipped": "time limit" if timed_out else f"the check ended with exit code {code}: {text[-200:]}"}
+
+
+def geometry_findings(path: str, res: dict[str, Any]) -> tuple[list[str], str]:
+  """(issues, ok line) for one IFC deliverable from ifc_geometry()'s result."""
+  if res.get("skipped"):
+    return [], ""
+  if not res.get("opened"):
+    return [
+        f"CORRUPT: {path} does not open with ifcopenshell.open() ({res.get('error')}); write the model with"
+        " ifcopenshell, not as hand-typed STEP text, and open it again before you finish"
+    ], ""
+  if res.get("error"):
+    return [], ""
+  products, shaped = int(res.get("products") or 0), int(res.get("shaped") or 0)
+  tried, failed = int(res.get("tried") or 0), int(res.get("failed") or 0)
+  found = []
+  if res.get("clashes"):
+    found.append(
+        f"{CLASH}: {path}: {res['clashes']} pair(s) of solids overlap by more than {CLASH_TOL_M * 1000:.0f} mm (world"
+        f" bounding boxes of {res.get('solids')} solids). By kind: " + "; ".join(res.get("clash_kinds") or [])
+        + ". Largest: " + "; ".join(res.get("clash_examples") or [])
+        + ". The brief requires zero hard clashes: one is enough to score the model zero. Move or reroute those"
+        " elements (change elevation, offset around columns, stop a segment short of the next one instead of"
+        " overlapping at joints), rebuild the model and check again until this count is 0"
+    )
+  if res.get("invalid"):
+    found.append(
+        f"{SCHEMA}: {path}: ifcopenshell.validate reports {res['invalid']} violation(s) of the IFC schema (attributes in"
+        " the wrong position or of the wrong type, a required attribute left empty, an invalid GlobalId), for example: "
+        + " | ".join(res.get("violations") or [])
+        + ". A grader that reads these entities raises an error and scores the file zero. Create every entity through"
+        " ifcopenshell (file.create_entity(...) with named attributes, ifcopenshell.guid.new() for GlobalIds) instead of"
+        " typing STEP lines, then run `import ifcopenshell.validate as v; log = v.json_logger(); v.validate(f, log);"
+        " print(len(log.statements))` until it prints 0"
+    )
+  if products and not shaped:
+    return found + [
+        f"{GEOMETRY}: {path}: none of its {products} IfcProduct entities carries a shape (Representation is empty), so a"
+        " grader that extracts geometry finds nothing. Give each element a body (profile + extrusion, placement) with"
+        " ifcopenshell and check it with ifcopenshell.geom.create_shape()"
+    ], ""
+  if failed:
+    return found + [
+        f"{GEOMETRY}: {path}: the geometry kernel (ifcopenshell.geom.create_shape) fails on {failed} of the {tried}"
+        f" products tried ({shaped} of {products} carry a shape): " + "; ".join(res.get("errors") or [])
+        + ". A grader that extracts solids rejects such a file whatever its content. Rebuild those elements with"
+        " ifcopenshell (closed 2D profile, extrusion depth > 0, placement) and run create_shape() on every product"
+    ], ""
+  if found:
+    return found, ""
+  return [], f"{path}: passes IFC schema validation; geometry extracted for {tried} of {shaped} shaped products"
+
+
+# SELF_CHECK: the format gate (selfcheck.format_finding): a data deliverable that holds a script, or does not start
+# as its format does, is CORRUPT whatever a lenient parser makes of it. Set by the harness.
+FORMAT_GATE = False
 
 # DXF_LAYER_CHECK (variant D): a required drawing layer counts when entities
 # sit on it, not when its name is in the layer table. Set by the harness.
@@ -504,8 +699,12 @@ def is_placeholder(info: dict[str, Any]) -> bool:
   return MARKER in text
 
 
-async def verify(session: taskbridge.Session, cl: Any) -> Report:
-  """Checks every deliverable of the checklist."""
+async def verify(session: taskbridge.Session, cl: Any, quick: bool = False) -> Report:
+  """Checks every deliverable of the checklist.
+
+  `quick` (the draft-gate checkpoints) leaves out the slow model checks: IFC solids and clashes, and the re-run of a
+  script deliverable, which can take minutes and would repeat every turn in the wrap-up window.
+  """
   issues, ok = [], []
   report = Report(issues, ok)
   for d in cl.deliverables:
@@ -538,7 +737,43 @@ async def verify(session: taskbridge.Session, cl: Any) -> Report:
             " (a starter/template, not your result); write your own content to it"
         )
         continue
+    before = len(issues)
     _check_bytes(d.path, data, d, issues, ok, templates=templates, report=report)
+    if IFC_GEOM and not quick and parsers.ext_of(d.path) == "ifc" and not any(
+        i.startswith(("CORRUPT", "PLACEHOLDER")) for i in issues[before:]):
+      res = await ifc_geometry(data, CLASH_CHECK)
+      found, note = geometry_findings(d.path, res)
+      issues += found
+      if note:
+        ok.append(note)
+      if res.get("skipped"):
+        await session.log(f"verify: geometry check of {d.path} skipped: {res['skipped']}"[:400])
+    if IFC_GEOM and CLASH_CHECK and not quick and parsers.ext_of(d.path) == "py":
+      sibling = d.path.rsplit("/", 1)[0] + "/model.ifc" if "/" in d.path else "model.ifc"
+      # The grader runs the final script itself: run it again here so a script edited after the
+      # last check (and now failing) is caught, and the model checked below is the one it builds.
+      folder, name = (d.path.rsplit("/", 1) if "/" in d.path else (".", d.path))
+      try:
+        run = await session.exec(f"cd {shlex.quote(folder)} && timeout {SCRIPT_RUN_SECONDS} python3 {shlex.quote(name)} 2>&1 | tail -c 1500; exit ${{PIPESTATUS[0]}}",
+                                 timeout_sec=SCRIPT_RUN_SECONDS + 30)
+      except taskbridge.TaskError as exc:
+        run = {"exit_code": None, "output": str(exc)}
+      code = run.get("exit_code")
+      if code not in (0, None) or run.get("timed_out"):
+        tail = (run.get("output") or "").strip()[-700:]
+        issues.append(f"SCRIPT_FAILS: {d.path} exits with code {code} when run as `python3 {name}` from {folder}"
+                      f" (the grader runs it exactly like this and scores a failing script 0). Fix it and run it again. Output tail: {tail}")
+        continue
+      try:
+        side = await session.read_result(sibling)
+      except taskbridge.TaskError:
+        side = {}
+      if side.get("ok") and not side.get("truncated") and int(side.get("size") or 0):
+        res = await ifc_geometry(base64.b64decode(side.get("content_b64") or ""), True)
+        found, note = geometry_findings(f"{sibling} (built by {d.path}; run the script again after every change)", res)
+        issues += found
+        if note:
+          ok.append(note)
   report.issues, report.ok = issues, ok
   return report
 
@@ -658,6 +893,13 @@ def _check_bytes(
 ) -> None:
   """Parses `data` as `path`'s kind and checks it against `d`'s expectations."""
   label = f"{inside}{path}"
+  if FORMAT_GATE:
+    import selfcheck  # pylint: disable=g-import-not-at-top
+
+    finding = selfcheck.format_finding(label, path, data)
+    if finding:
+      issues.append(finding)
+      return
   info = parsers.parse(path, data, detail=400)
   kind = info.get("kind")
   if not info.get("ok"):

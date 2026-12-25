@@ -590,3 +590,66 @@ smoke scenario 11.
 Not fixed here, and the larger part of the remaining gap on register-scored tasks: the register must trace each
 requirement to the project document and clause that states it. PROVENANCE_CHECK looks at designations only; a
 document-name check on `document`/`source` columns against the workspace's file names is the next candidate.
+
+## 15. Round 4: libraries the task container lacks, and the switches for it (2026-12-10)
+
+What round 1 showed (GLM-5.2, variant E): `data-center-site-model` scored 0 with `EXTRACTION_FAILED`. The task
+container has no BIM library, so the model typed the IFC as STEP text. The file parsed, and the verifier of that
+round answered "1 ok". Read offline with ifcopenshell, the same file has 55 schema violations (property sets with
+their attributes in the wrong positions, invalid GlobalIds); the task's own example file has none. Geometry was not
+the problem: all 7 shaped products of that file extract cleanly.
+
+Two switches, both off unless set, both general (no task content, no branch on the task):
+
+- `TOOLBOX_PY=1` (`toolbox.py`, the `toolbox_py` tool in `engine.py`). The serve container already holds
+  ifcopenshell, ezdxf, pymupdf, openpyxl and python-docx for the harness's own parsers. The tool runs a script the
+  model wrote with that interpreter in a scratch directory: `inputs` are read from the task container over the
+  protocol and copied in, `outputs` are copied back after exit code 0, and only under the task's output folder (the
+  common folder of the checklist's deliverable paths, or the workdir). A path that leaves that folder (`..`, a
+  symlink, an absolute path elsewhere) is refused. Limits per run: `TOOLBOX_TIMEOUT_SEC` 120 (up to
+  `TOOLBOX_MAX_TIMEOUT_SEC` 600), `TOOLBOX_MEM_MB` 2048, `TOOLBOX_FILE_MB` 64 per file, `TOOLBOX_DIR_MB` 300 for
+  the directory, `TOOLBOX_OUTPUT_CHARS` 12000 of output; the child has its own process group (killed at the limit
+  and on cancel) and an environment without the harness's settings and keys. The opening message lists the
+  libraries and names the ones the tooling probe found missing in the task container.
+- `IFC_GEOM_CHECK=1` (`verify.py`, `ifc_geometry` and `geometry_findings`). An IFC deliverable is written to a
+  file and, in a child process, opened with `ifcopenshell.open`, validated with `ifcopenshell.validate` (schema,
+  without EXPRESS rules) and up to `IFC_GEOM_PRODUCTS` 150 products go through `ifcopenshell.geom.create_shape`
+  within `IFC_GEOM_SECONDS` 40. Findings: `SCHEMA` (violations, with examples), `GEOMETRY` (no product carries a
+  shape, or the kernel fails on some), `CORRUPT` (does not open). They take a repair round like any other finding.
+  A check that does not finish (time limit, kernel crash) is logged and is not a finding.
+
+Limits of this change, known before any paid run: the toolbox runs in the serve container (2 CPUs, 4 GB, 1 GB of
+`/tmp`), so heavy scripts belong in the task container; the child is not a security sandbox (same user as the
+harness, it can read the harness's files); the library versions are the serve container's (ifcopenshell 0.9.0),
+which may differ from a version a brief names for the task container.
+
+## 16. Round 4: hard gates measured before the finish, and the switch for it (2026-12-10)
+
+What round 1 showed: both `data-hall-mep-routing` tasks scored 0 with a valid file. The grader's gates failed
+(26,102 and 52,262 hard clashes; rows without service; coverage 0.0). By the 12-10 diagnosis of those runs the model answered that it was done without counting its own
+clashes or served rows: the harness verified the file's shape, nobody measured the constraints the brief calls
+"checked mechanically". By the same diagnosis ten dev tasks score `0.4 p + 0.6 G O'`, where one
+failed gate G removes more than half of the score.
+
+One switch, off unless set, general (the harness knows no constraint of any task):
+
+- `SELF_CHECK=1` (`selfcheck.py`; `SiteHooks.on_final`, `on_budget`, `after_tools` in `harness.py`). The opening
+  message tells the model to keep a self-check file, `SELF_CHECK_PATH` (default `/tmp/harness_selfcheck.json`,
+  outside every deliverable folder): one row per hard constraint of the brief with `constraint`, `measured`,
+  `limit`, `pass` and `how`, written by a script of its own that measures the delivered files (a script
+  deliverable is run the way the brief says the grader runs it; for geometry, pairwise intersections and served
+  share). When the model answers without a tool call and the deliverables exist and parse, the harness reads the
+  file and refuses the finish while it is missing, not JSON, empty without a `no_hard_constraints` reason, has a
+  row that is not met or not measured, or is older than a deliverable (one `stat` call). At most
+  `SELF_CHECK_ROUNDS` (3) refusals per task; after that the run finishes with what there is and the log line
+  `selfcheck at the end: ...` records the state. Not within the last `SELF_CHECK_MIN_MINUTES` (15) of the task.
+  At the turn budget an unmet row counts as an open finding for the extension rule. The self-check file is the
+  model's own claim: the harness does not put it into the final message.
+- The format gate (`selfcheck.format_finding`, on with the same switch): a data deliverable (`.ifc`, `.csv`,
+  `.json`, `.xlsx`, ...) whose bytes are Python source, or that does not start as its format does (STEP header, PDF,
+  PNG, zip container), is `CORRUPT`, which blocks the finish like a missing file. Script, text and unknown formats
+  are left alone.
+
+Known limits before any paid run: the harness cannot tell a measured value from an invented one, it only makes the
+measurement a required step and repeats the model's own failing rows back to it; a task without hard constraints
+costs one extra turn (the file with the reason); the rounds add model turns to every task.

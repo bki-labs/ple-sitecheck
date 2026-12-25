@@ -1110,6 +1110,53 @@ async def main() -> int:
     engine.client = real_client
   check(isinstance(got21, engine.StreamTimeout) and engine.timed_out(got21) and engine.retryable(got21), f"a stream that goes silent after it started is a retryable timeout, not a crash of the loop: {type(got21).__name__}")
 
+  # 22. THINK_GUARD: a turn that ends at the output limit with no text and no call lowers the reasoning level
+  class LogSession(StubSession):
+    def __init__(self):
+      super().__init__({})
+      self.logs = []
+
+    async def log(self, text):
+      self.logs.append(text)
+
+  async def think_run(guard: bool, start: str = "high"):
+    sess = LogSession()
+    a = engine.Agent(sess, "sys", [{"role": "user", "content": "INSTRUCTION"}], max_turns=12)
+    a.effort = {"reasoning_effort": start}
+    seen = []
+
+    async def reasoning_only(messages, *args, **kwargs):
+      seen.append((a.effort.get("reasoning_effort"), a.output_limit()))
+      r = engine.Reply()
+      if len(seen) in (1, 2):
+        r.finish = "length"  # the whole limit went to hidden reasoning
+        return r
+      if len(seen) <= 9:
+        r.finish = "tool_calls"
+        r.calls[0] = {"id": f"c{a.turn}", "name": "mcp_find", "arguments": '{"query": "x"}', "extra": {}, "function_extra": {}}
+        return r
+      r.finish, r.text = "stop", "All done."
+      return r
+
+    a.stream = reasoning_only
+    old = engine.THINK_GUARD
+    engine.THINK_GUARD = guard
+    try:
+      text = await a.run()
+    finally:
+      engine.THINK_GUARD = old
+    return a, sess, seen, text
+
+  a22, s22, seen22, t22 = await think_run(True)
+  check([e for e, _ in seen22[:4]] == ["high", "medium", "low", "low"], f"reasoning guard: each reasoning-only turn asks the next call for one level less: {[e for e, _ in seen22[:4]]}")
+  check(a22.think_exhausted == 2 and sum("reasoning guard" in l for l in s22.logs) == 2 and "(2 so far)" in "".join(s22.logs), "reasoning guard: the transcript counts the turns lost to reasoning")
+  check(any("hidden" in str(m.get("content")) and m["role"] == "user" for m in a22.messages), "reasoning guard: the model is told to act with a tool call, not to continue thinking")
+  check(seen22[-1][0] == engine.EFFORT and t22 == "All done.", f"reasoning guard: the configured level returns after {engine.THINK_GUARD_HOLD} turns with tool calls: {seen22[-1][0]}")
+  a22b, s22b, seen22b, _ = await think_run(False)
+  check(a22b.think_exhausted == 0 and {e for e, _ in seen22b} == {"high"} and not any("reasoning guard" in l for l in s22b.logs), "THINK_GUARD=0: the level never changes (the loop as before)")
+  a22c, s22c, seen22c, _ = await think_run(True, start="low")
+  check([o for _, o in seen22c[:3]] == [32000, 16000, 8000] and a22c.think_exhausted == 2 and {e for e, _ in seen22c[:3]} == {"low"}, f"reasoning guard at the lowest level: the output limit is halved instead: {[o for _, o in seen22c[:3]]}")
+
   print(f"\n{len(FAILS)} failures")
   return 1 if FAILS else 0
 

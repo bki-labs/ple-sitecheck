@@ -22,6 +22,8 @@ except OSError: sys.exit(1)" 2>/dev/null && return 0; sleep 0.5; done; return 1;
 
 echo "### 0. unit regressions (thought tags, read_file on documents, checklist phrasing)"
 $PY tests/test_units.py || status=1
+echo; echo "### 0b. round 4 units (toolbox_py, IFC schema and geometry check)"
+$PY tests/test_round4.py || status=1
 
 echo; echo "### 1. checklist regression over the 29 dev-task instructions (needs the public template clone; SKIP_CHECKLIST=1 to skip)"
 [ -n "${SKIP_CHECKLIST:-}" ] || $PY tests/test_checklist.py || status=1
@@ -179,6 +181,30 @@ wait_port $((MOCK_PORT+9)) || { echo "mock model did not start"; exit 1; }
 MODEL_BASE_URL=http://127.0.0.1:$((MOCK_PORT+9))/v1 MODEL_API_KEY=mock MODEL_NAME=mock-flash PORT=$((SRV_PORT+10))   MAX_TURNS=20 ARCHIVE_SALVAGE=1 STALL_NUDGE=1 TURN_EXTEND_ROUNDS=2 TURN_EXTEND_TURNS=10 $PY serve.py & pids+=($!)
 wait_port $((SRV_PORT+10)) || { echo "serve.py did not listen"; exit 1; }
 $PY tests/fake_evaluator.py --port $((SRV_PORT+10)) --workdir "$WORK" --setup --agent-timeout 3600   --path-prepend "$VENV_BIN" --expect-usage --forbid-final "<thought>"   --expect output/report.md output/schedule.xlsx output/memo.docx   --expect-log "checklist: 3 deliverables" "verify: 3 ok, 0 issues" || status=1
+kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.5
+
+echo; echo "### 12. round 4 switches (TOOLBOX_PY, IFC_GEOM_CHECK): the tool is offered and run outside the workdir, its output lands in the output folder"
+rm -rf "$WORK"; mkdir -p "$WORK"
+MOCK_WORKDIR="$PWD/$WORK" $PY tests/mock_model.py --port $((MOCK_PORT+10)) & pids+=($!)
+wait_port $((MOCK_PORT+10)) || { echo "mock model did not start"; exit 1; }
+MODEL_BASE_URL=http://127.0.0.1:$((MOCK_PORT+10))/v1 MODEL_API_KEY=mock MODEL_NAME=mock-flash PORT=$((SRV_PORT+11))   MAX_TURNS=20 TOOLBOX_PY=1 IFC_GEOM_CHECK=1 $PY serve.py & pids+=($!)
+wait_port $((SRV_PORT+11)) || { echo "serve.py did not listen"; exit 1; }
+$PY tests/fake_evaluator.py --port $((SRV_PORT+11)) --workdir "$WORK" --setup --agent-timeout 3600   --path-prepend "$VENV_BIN" --expect-usage --forbid-final "<thought>"   --expect output/report.md output/schedule.xlsx output/memo.docx output/toolbox_note.txt   --expect-log "toolbox: on, outputs go under" "toolbox_py: exit 0" "toolbox: 1 run(s), 1 file(s) copied" "verify: 3 ok, 0 issues" || status=1
+kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.5
+
+echo; echo "### 13. SELF_CHECK on top of the round 4 switches: finish refused without the self-check file, refused again on an unmet row, accepted once every row is met"
+rm -rf "$WORK"; mkdir -p "$WORK"
+SC_FILE="$PWD/tests/_work/selfcheck.json"; rm -f "$SC_FILE"
+SELF_CHECK_PATH="$SC_FILE" MOCK_WORKDIR="$PWD/$WORK" $PY tests/mock_model.py --port $((MOCK_PORT+11)) & pids+=($!)
+wait_port $((MOCK_PORT+11)) || { echo "mock model did not start"; exit 1; }
+MODEL_BASE_URL=http://127.0.0.1:$((MOCK_PORT+11))/v1 MODEL_API_KEY=mock MODEL_NAME=mock-flash PORT=$((SRV_PORT+12)) \
+  MAX_TURNS=30 TOOLBOX_PY=1 IFC_GEOM_CHECK=1 SELF_CHECK=1 SELF_CHECK_PATH="$SC_FILE" $PY serve.py & pids+=($!)
+wait_port $((SRV_PORT+12)) || { echo "serve.py did not listen"; exit 1; }
+$PY tests/fake_evaluator.py --port $((SRV_PORT+12)) --workdir "$WORK" --setup --agent-timeout 3600 \
+  --path-prepend "$VENV_BIN" --expect-usage --forbid-final "<thought>" \
+  --expect output/report.md output/schedule.xlsx output/memo.docx output/toolbox_note.txt \
+  --expect-log "selfcheck: round 1/3" ": missing" "selfcheck: round 2/3" ": failing: every load case has a row: measured 3" \
+  "selfcheck: 2 check(s), all met" "selfcheck at the end: ok, 2 check(s), 2/3 round(s) used" "verify: 3 ok, 0 issues" || status=1
 kill "${pids[@]}" 2>/dev/null; pids=(); sleep 0.5
 
 if [ "${1:-}" = "--real" ]; then

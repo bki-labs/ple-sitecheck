@@ -86,6 +86,26 @@ MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
+# THINK_GUARD: a turn that ends at the output limit with no visible text and no
+# tool call spent the whole limit on hidden reasoning. The same call again ends
+# the same way, so the next calls ask for one reasoning level less
+# (EFFORT_LADDER) and the model is told to act with a tool call. The lower
+# level is kept for THINK_GUARD_HOLD turns with tool calls, then the configured
+# one returns. At the lowest level (or when the endpoint takes no level) the
+# output limit is halved instead, down to THINK_GUARD_MIN_OUTPUT, so a turn
+# that still only reasons costs less. Claude is handled separately (its
+# thinking needs a larger limit, not a lower level).
+THINK_GUARD = os.environ.get("THINK_GUARD", "1") == "1"
+THINK_GUARD_HOLD = int(os.environ.get("THINK_GUARD_HOLD", "6"))
+THINK_GUARD_MIN_OUTPUT = int(os.environ.get("THINK_GUARD_MIN_OUTPUT", "8000"))
+EFFORT_LADDER = ("max", "xhigh", "high", "medium", "low")
+THINK_GUARD_PROMPT = (
+    "Your last reply used the whole {limit}-token output limit on hidden"
+    " reasoning and produced no text and no tool call, so nothing happened."
+    " Do not plan the whole task in your head. Take one small step now with a"
+    " tool call: compute with bash, save findings to a notes file, and write"
+    " each deliverable with write_file (long files in parts)."
+)
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -358,6 +378,35 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+# TOOLBOX_PY: offered only when the harness hands the agent a toolbox (toolbox.py)
+TOOLBOX_TOOL = tool(
+    "toolbox_py",
+    "Run a Python script OUTSIDE the task container, in the harness's own"
+    " interpreter, which has engineering libraries the container may lack"
+    " (see the opening message). Files persist in the toolbox's working"
+    " directory between calls. Returns the exit code and the output.",
+    ["code"],
+    code={"type": "string", "description": "Python source, run as a file."},
+    inputs={
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Task-container paths to copy into the working directory first."
+        ),
+    },
+    outputs={
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Files the code writes (relative to the working directory) to"
+            " copy into the task's output folder when the script exits 0."
+        ),
+    },
+    timeout_sec={
+        "type": "integer",
+        "description": "Stop the script after this many seconds.",
+    },
+)
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -1153,6 +1202,7 @@ class Agent:
     self.max_turns = max_turns
     self.turn = 0
     self.tools = list(TOOLS)
+    self.toolbox: Any = None  # TOOLBOX_PY: set by use_toolbox()
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -1166,6 +1216,10 @@ class Agent:
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": EFFORT}
+    # THINK_GUARD: turns whose whole output limit went to reasoning, and the
+    # turns with tool calls left before the configured level returns
+    self.think_exhausted = 0
+    self.effort_hold = 0
     # sampling parameters (TEMPERATURE); emptied if an endpoint refuses them
     self.sampling: dict[str, Any] = {}
     temperature = os.environ.get("TEMPERATURE", TEMPERATURE)
@@ -1191,6 +1245,12 @@ class Agent:
     # after a failed notes call: the prompt size at which compact() is tried
     # again (0 = at compact_at(), as usual)
     self.compact_after = 0
+
+  def use_toolbox(self, box: Any) -> None:
+    """Offers the `toolbox_py` tool, backed by `box` (a toolbox.Toolbox)."""
+    if self.toolbox is None:
+      self.tools.append(TOOLBOX_TOOL)
+    self.toolbox = box
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1313,6 +1373,18 @@ class Agent:
               f"turn {self.turn}: the output limit went to thinking; raised"
               f" to {self.output_ceiling} tokens"
           )
+        if (
+            THINK_GUARD
+            and not CACHE_MARK
+            and reply.finish == "length"
+            and not reply.calls
+        ):
+          self.messages.append({
+              "role": "user",
+              "content": THINK_GUARD_PROMPT.format(limit=self.max_output),
+          })
+          await self.session.log(self.lower_effort())
+          continue
         self.messages.append({
             "role": "user",
             "content": (
@@ -1322,6 +1394,7 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
+      self.restore_effort()
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
@@ -1695,6 +1768,43 @@ class Agent:
     self.token_limit = "max_tokens"
     return True
 
+  def lower_effort(self) -> str:
+    """Reacts to a turn whose whole output limit went to hidden reasoning.
+
+    Asks the next calls for one reasoning level less; at the lowest level, or
+    when the endpoint takes no level, halves the output limit instead.
+
+    Returns:
+      The transcript line that says what changed, with the running count.
+    """
+    self.think_exhausted += 1
+    self.effort_hold = THINK_GUARD_HOLD
+    now = self.effort.get("reasoning_effort")
+    what = "nothing left to lower"
+    if now in EFFORT_LADDER and now != EFFORT_LADDER[-1]:
+      lower = EFFORT_LADDER[EFFORT_LADDER.index(now) + 1]
+      if lower == "xhigh":  # few endpoints know it
+        lower = "high"
+      self.effort = {"reasoning_effort": lower}
+      what = f"reasoning_effort {now} -> {lower}"
+    elif self.output_ceiling > THINK_GUARD_MIN_OUTPUT:
+      before = self.output_ceiling
+      self.output_ceiling = max(THINK_GUARD_MIN_OUTPUT, before // 2)
+      what = f"output limit {before} -> {self.output_ceiling} tokens"
+    return (
+        f"reasoning guard: turn {self.turn} spent the whole"
+        f" {self.max_output}-token output limit on reasoning, no text and no"
+        f" tool call ({self.think_exhausted} so far); {what}"
+    )
+
+  def restore_effort(self) -> None:
+    """Counts a turn with tool calls; returns to the configured level in time."""
+    if self.effort_hold <= 0:
+      return
+    self.effort_hold -= 1
+    if self.effort_hold == 0 and self.effort:
+      self.effort = {"reasoning_effort": EFFORT}
+
   def drop_effort(self, error: str) -> bool:
     """Stops sending `reasoning_effort` once an endpoint refuses it.
 
@@ -2064,6 +2174,7 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          **({"toolbox_py": self.toolbox_py} if self.toolbox else {}),
       }.get(name)
       return (
           clip(await handler(**args))
@@ -2119,6 +2230,33 @@ class Agent:
         "exit code"
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
+
+  async def toolbox_py(
+      self,
+      code: str = "",
+      inputs: list[str] | None = None,
+      outputs: list[str] | None = None,
+      timeout_sec: int | None = None,
+  ) -> str:
+    """Runs `code` in the harness's toolbox (TOOLBOX_PY; see toolbox.py).
+
+    Args:
+      code: Python source.
+      inputs: Task-container paths copied into the toolbox first.
+      outputs: Files of the toolbox's working directory copied back into the
+        task's output folder after a clean exit.
+      timeout_sec: Time limit, cut to end before the time kept for the final
+        summary.
+
+    Returns:
+      Exit code, output and what was copied.
+    """
+    left = self.session.time_left()
+    limit = taskbridge.positive_int(timeout_sec, 0) or None
+    if left is not None:
+      room = max(1, int(left - self.finish_margin))
+      limit = min(limit or room, room, 600)
+    return await self.toolbox.run(code, inputs, outputs, limit)
 
   async def read_file(self, path: str) -> str:
     """Reads a UTF-8 text file from `path` in the task container.
