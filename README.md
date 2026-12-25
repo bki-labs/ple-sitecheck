@@ -135,8 +135,9 @@ of that gap comes from one noisy task. Each fix has a switch in
 - Dev-set `artifacts/`, write-up results and scripts added.
 
 Changes made after run R1 (IFC schema and clash checks, a self-check gate,
-a script re-run at verify) are not in this commit. They are being evaluated
-in a full re-run and will be published with their own artifacts.
+a script re-run at verify) are not in the submitted commit. A full re-run with
+them stopped after 15 of 29 tasks when the compute credit ran out, so they have
+no full dev-set score. The write-up reports the partial results.
 
 ## Data terms
 
