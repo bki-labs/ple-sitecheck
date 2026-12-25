@@ -974,6 +974,7 @@ async def solve(session: taskbridge.Session) -> str:
     added = checklist_mod.merge_model(cl, text) if text else 0
     how = f", refined by the model (+{added})" if text else ""
   verify.CLASH_CHECK = CLASH_CHECK and IFC_GEOM_CHECK and "clash" in (session.instruction + brief).lower()
+  verify.SCRIPT_ARGV = "sys.argv" in session.instruction + brief
   if verify.CLASH_CHECK:
     await session.log("verify: clash check on (the brief asks for a clash-free model)")
   dropped = drop_brief_files(cl, files)

@@ -133,6 +133,9 @@ IFC_GEOM_SECONDS = int(os.environ.get("IFC_GEOM_SECONDS", "40"))
 CLASH_CHECK = False
 CLASH_TOL_M = float(os.environ.get("CLASH_TOL_M", "0.002"))
 SCRIPT_RUN_SECONDS = int(os.environ.get("SCRIPT_RUN_SECONDS", "300"))
+SCRIPT_SCRATCH = "/tmp/sitecheck_run"
+# The brief says the script writes to sys.argv[1]. Set by the harness.
+SCRIPT_ARGV = False
 CLASH = "CLASH"
 GEOMETRY = "GEOMETRY"
 SCHEMA = "SCHEMA"
@@ -200,19 +203,24 @@ try:
         lo = np.array([b[1] for b in boxes]).reshape(-1, 3)
         hi = np.array([b[2] for b in boxes]).reshape(-1, 3)
         order = np.argsort(lo[:, 0]) if len(boxes) else []
-        pairs = []
+        pairs, floor = [], 0
         for k, i in enumerate(order):
             for j in order[k + 1:]:
                 if lo[j, 0] >= hi[i, 0] - tol:
                     break
                 ov = np.minimum(hi[i], hi[j]) - np.maximum(lo[i], lo[j])
                 if (ov > tol).all():
-                    pairs.append((float(ov.min()), i, j))
+                    kinds = [boxes[i][0].is_a(), boxes[j][0].is_a()]
+                    if kinds.count("IfcCovering") == 1:  # a service rising through a floor or ceiling finish
+                        floor += 1
+                    else:
+                        pairs.append((float(ov.min()), i, j))
         pairs.sort(reverse=True)
         def name(e):
             return f"{e.is_a()} '{getattr(e, 'Name', None) or e.GlobalId}'"
         out["solids"] = len(boxes)
         out["clashes"] = len(pairs)
+        out["through_covering"] = floor
         from collections import Counter
         out["clash_kinds"] = [f"{a} x {b}: {n}" for (a, b), n in Counter(
             tuple(sorted((boxes[i][0].is_a(), boxes[j][0].is_a()))) for _, i, j in pairs).most_common(6)]
@@ -754,14 +762,23 @@ async def verify(session: taskbridge.Session, cl: Any, quick: bool = False) -> R
       # last check (and now failing) is caught, and the model checked below is the one it builds.
       folder, name = (d.path.rsplit("/", 1) if "/" in d.path else (".", d.path))
       try:
-        run = await session.exec(f"cd {shlex.quote(folder)} && timeout {SCRIPT_RUN_SECONDS} python3 {shlex.quote(name)} 2>&1 | tail -c 1500; exit ${{PIPESTATUS[0]}}",
-                                 timeout_sec=SCRIPT_RUN_SECONDS + 30)
+        if SCRIPT_ARGV and b"sys.argv" in data:
+          # A script that takes its output path is run by a grader with a path of its own, on a copy, from
+          # another folder: do the same, so a hard-coded path or a stale model.ifc cannot hide a fault.
+          how = f"python3 {name} <scratch>/built/model.ifc, on a copy in an empty folder"
+          sibling = f"{SCRIPT_SCRATCH}/built/model.ifc"
+          command = (f"rm -rf {SCRIPT_SCRATCH} && mkdir -p {SCRIPT_SCRATCH}/built {SCRIPT_SCRATCH}/output"
+                     f" && cp {shlex.quote(folder)}/{shlex.quote(name)} {SCRIPT_SCRATCH}/ && cd {SCRIPT_SCRATCH}"
+                     f" && timeout {SCRIPT_RUN_SECONDS} python3 {shlex.quote(name)} {sibling}")
+        else:
+          how, command = f"python3 {name}", f"cd {shlex.quote(folder)} && timeout {SCRIPT_RUN_SECONDS} python3 {shlex.quote(name)}"
+        run = await session.exec(command + " 2>&1 | tail -c 1500; exit ${PIPESTATUS[0]}", timeout_sec=SCRIPT_RUN_SECONDS + 30)
       except taskbridge.TaskError as exc:
         run = {"exit_code": None, "output": str(exc)}
       code = run.get("exit_code")
       if code not in (0, None) or run.get("timed_out"):
         tail = (run.get("output") or "").strip()[-700:]
-        issues.append(f"SCRIPT_FAILS: {d.path} exits with code {code} when run as `python3 {name}` from {folder}"
+        issues.append(f"SCRIPT_FAILS: {d.path} exits with code {code} when run as `{how}`"
                       f" (the grader runs it exactly like this and scores a failing script 0). Fix it and run it again. Output tail: {tail}")
         continue
       try:
@@ -774,6 +791,15 @@ async def verify(session: taskbridge.Session, cl: Any, quick: bool = False) -> R
         issues += found
         if note:
           ok.append(note)
+        if res.get("skipped"):
+          await session.log(f"verify: geometry check of {sibling} skipped: {res['skipped']}"[:400])
+      elif side.get("ok") and side.get("truncated"):
+        await session.log(f"verify: {sibling} is too large to read ({side.get('size')} bytes), clashes NOT checked")
+      elif SCRIPT_ARGV and b"sys.argv" in data:
+        issues.append(f"SCRIPT_FAILS: {d.path} ended without an error but wrote no file to the path given as its first"
+                      f" argument (run as `{how}`). Write the model to sys.argv[1] when it is given")
+      else:
+        await session.log(f"verify: no {sibling} after running {d.path}, clashes NOT checked")
   report.issues, report.ok = issues, ok
   return report
 

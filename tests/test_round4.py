@@ -247,6 +247,58 @@ async def main() -> int:
   check(clean.issues == [] and any("passes IFC schema validation" in o for o in clean.ok), f"verify: a valid model stays clean with the check on: {clean.issues}")
   check("SCHEMA" in verify.summary_lines(on), "verify: an open schema finding is listed among the known gaps of the final message")
 
+  # ---- CLASH_CHECK on a script deliverable: run it the way a grader does
+  import subprocess  # pylint: disable=g-import-not-at-top
+  import tempfile  # pylint: disable=g-import-not-at-top
+  script = """
+import sys, numpy as np, ifcopenshell, ifcopenshell.guid as g
+import ifcopenshell.api.root as root, ifcopenshell.api.unit as unit, ifcopenshell.api.context as ctx
+import ifcopenshell.api.geometry as geo
+out, kinds = sys.argv[1] if len(sys.argv) > 1 else "elsewhere.ifc", %r
+f = ifcopenshell.file(schema="IFC4")
+root.create_entity(f, ifc_class="IfcProject", name="p"); unit.assign_unit(f)
+body = ctx.add_context(f, context_type="Model", context_identifier="Body", target_view="MODEL_VIEW", parent=ctx.add_context(f, context_type="Model"))
+for k in kinds:
+    e = root.create_entity(f, ifc_class=k, name=k); geo.edit_object_placement(f, product=e, matrix=np.eye(4))
+    r = geo.add_wall_representation(f, context=body, length=1, height=1, thickness=0.5)
+    geo.assign_representation(f, product=e, representation=r)
+%s
+"""
+
+  class ShellSession(BoxSession):
+    """Files on disk under `root`, commands through bash."""
+
+    async def exec(self, command, timeout_sec=120):
+      env = dict(os.environ, PATH=os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"])
+      p = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=timeout_sec, env=env)
+      return {"exit_code": p.returncode, "output": p.stdout + p.stderr}
+
+    async def read_result(self, path):
+      if not os.path.exists(path):
+        return {"ok": False, "error": "missing"}
+      data = pathlib.Path(path).read_bytes()
+      return {"ok": True, "content_b64": base64.b64encode(data).decode(), "size": len(data), "truncated": False}
+
+  async def run_script(kinds, end, argv=True):
+    with tempfile.TemporaryDirectory() as root:
+      target = f"{root}/solution.py"
+      pathlib.Path(target).write_text(script % (kinds, end))
+      plan = checklist.Checklist(workdir=root, base=root, deliverables=[checklist.Deliverable(path=target, kind="py")])
+      keep = verify.IFC_GEOM, verify.CLASH_CHECK, verify.SCRIPT_ARGV
+      verify.IFC_GEOM, verify.CLASH_CHECK, verify.SCRIPT_ARGV = True, True, argv
+      try:
+        return (await verify.verify(ShellSession(), plan)).issues
+      finally:
+        verify.IFC_GEOM, verify.CLASH_CHECK, verify.SCRIPT_ARGV = keep
+
+  hit, floor, silent, plain = await asyncio.gather(
+      run_script(["IfcWall", "IfcPipeSegment"], "f.write(out)"), run_script(["IfcCovering", "IfcPipeSegment"], "f.write(out)"),
+      run_script(["IfcWall"], ""), run_script(["IfcWall", "IfcPipeSegment"], "f.write(out)", argv=False))
+  check(any(i.startswith("CLASH") and "1 pair" in i for i in hit), f"script: the model written to sys.argv[1] is the one checked: {hit}")
+  check(not any(i.startswith(("CLASH", "SCRIPT_FAILS")) for i in floor), f"script: a pipe through a floor covering is no clash: {floor}")
+  check(any("wrote no file" in i for i in silent), f"script: a run that writes nothing is reported: {silent}")
+  check(not any(i.startswith("SCRIPT_FAILS") for i in plain), f"script: without sys.argv in the brief the script runs as before: {plain}")
+
   # ---- SELF_CHECK: the file
   def sc(obj) -> bytes:
     return json.dumps(obj).encode()
