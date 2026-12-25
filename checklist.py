@@ -30,8 +30,18 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import posixpath
 import re
+
+# h9 switches (on by default; "0" gives the h8 behaviour):
+# ZIP_MEMBERS: files listed under "X.zip containing" as a plain numbered or bulleted list are members of the zip, and
+#   a bare file name next to a zip deliverable is a member too, never a file of its own at the task root.
+# CONSTRAINT_ECHO: the brief's method/format rules ("edit X rather than ...", "at the zip root", "numbers not
+#   formulas") are kept on the checklist and shown again at every checkpoint.
+ZIP_MEMBERS = os.environ.get("ZIP_MEMBERS", "1") == "1"
+CONSTRAINT_ECHO = os.environ.get("CONSTRAINT_ECHO", "1") == "1"
+MAX_CONSTRAINTS = 8
 
 EXTS = (
     "xlsx|xlsm|csv|tsv|docx|pdf|md|txt|json|yaml|yml|ifc|dxf|dwg|py|zip|pptx|"
@@ -77,6 +87,23 @@ TICKS_RE = re.compile(r"`([^`]+)`")
 FENCE_RE = re.compile(r"```[a-z]*\n(.*?)```", re.S)
 LAYER_RE = re.compile(r"\blayers?\s+`([^`]+)`(?:\s*(?:,|and|or)\s*`([^`]+)`)*", re.I)
 IDENT_RE = re.compile(r"^[A-Za-z_][\w .\-/%()]*$")
+# ZIP_MEMBERS: "`output/submission.zip` containing", "a zip ... with these files", "package them into ... zip"
+ZIP_LEAD_RE = re.compile(
+    r"\.zip\b[^\n]{0,160}?\b(contain(?:s|ing)?|consist(?:s|ing)? of|includ(?:es|ing)|holds?|holding|with (?:these|the following))\b",
+    re.I,
+)
+# a list item that opens with a file name ("1. `name.ext`: ...", "- `name.ext` -- ...") or a folder ("1. `folder/`: ...")
+LIST_MEMBER_RE = re.compile(
+    rf"^\s{{0,6}}(?:[-*+]|\d+[.)])\s+(?:\*\*)?`?((?:[\w.\-]+/)*[\w.\-]+\.(?:{EXTS})|(?:[\w.\-]+/)+)`?(?:\*\*)?(?=\s*(?:[:;,(]|--|[—–-]|$))",
+    re.I,
+)
+INLINE_MEMBER_RE = re.compile(rf"`([\w.\-]+\.(?:{EXTS}))`", re.I)
+# "zip them to `x.zip`:", "pack them into one zip"
+ZIP_VERB_RE = re.compile(r"\b(?:zip|package|pack|bundle|archive)s?\s+(?:them|these|those|the\s+\w+\s+files|the files)\b[^\n]{0,120}\.zip\b", re.I)
+# a table row whose first cell is one file name: "| `name.json` | what it is |"
+TABLE_MEMBER_RE = re.compile(rf"^\s*\|\s*`([\w.\-]+\.(?:{EXTS}))`\s*\|", re.I)
+DELIVER_CONTEXT_RE = re.compile(r"\b(deliver\w*|write|produce|submit\w*|hand (?:back|in|over)|zip|package|issue)\b", re.I)
+INPUT_CONTEXT_RE = re.compile(r"\b(provided|given|inputs?|attached|library|corpus|shipped|you (?:have|receive)|workspace (?:holds|contains))\b", re.I)
 
 
 @dataclasses.dataclass
@@ -126,6 +153,9 @@ class Checklist:
   inputs: list[str] = dataclasses.field(default_factory=list)
   requirements: list[str] = dataclasses.field(default_factory=list)
   early_draft: bool = False
+  # CONSTRAINT_ECHO: method/format rules copied from the brief (model call, else the regex in `_constraints`)
+  constraints: list[str] = dataclasses.field(default_factory=list)
+  constraints_source: str = ""
 
   def find(self, path: str) -> Deliverable | None:
     for d in self.deliverables:
@@ -153,7 +183,12 @@ class Checklist:
     for d in self.deliverables:
       lines.append(f"- `{d.path}`" + (f" ({d.kind})" if d.kind else ""))
       if d.members:
-        lines.append("  - zip must contain at its root: " + ", ".join(f"`{m}`" for m in d.members))
+        lines.append(
+            "  - zip must contain at its root"
+            + (" (names as the brief writes them; a name with a placeholder letter stands for one file per item, a"
+               " name ending in / is a folder inside the zip)" if ZIP_MEMBERS else "")
+            + ": " + ", ".join(f"`{m}`" for m in d.members)
+        )
       for s, cols in d.sheets.items():
         label = "a sheet" if s.endswith("*") else f"sheet `{s}`"
         lines.append(f"  - {label}" + (": columns " + ", ".join(f"`{c}`" for c in cols) if cols else ""))
@@ -165,7 +200,19 @@ class Checklist:
       lines.append("")
       lines.append("Key requirements to design to (from the brief):")
       lines += [f"- {r}" for r in self.requirements[:25]]
+    if self.constraints:
+      lines.append("")
+      lines.append(self.constraints_block())
     return "\n".join(lines)
+
+  def constraints_block(self) -> str:
+    """The brief's method/format rules as a block that is shown again at each checkpoint ("" when there are none)."""
+    if not self.constraints:
+      return ""
+    return "\n".join(
+        ["Method and format rules of the brief (quoted; a deliverable that breaks one is not accepted):"]
+        + [f"- {c}" for c in self.constraints[:MAX_CONSTRAINTS]]
+    )
 
   def to_json(self) -> str:
     return json.dumps(
@@ -276,6 +323,17 @@ def extract(instruction: str, workdir: str, extra_text: str = "") -> Checklist:
     for name, sub in members.items():
       d = cl.add(Deliverable(path=resolve(name, base), kind=_kind(name), token=name))
       d.merge(sub)
+  if ZIP_MEMBERS:
+    zips = [d for d in cl.deliverables if d.kind == "zip"]
+    if zips:
+      target = _main_zip(zips)
+      for name in _listed_members(text):
+        if name not in target.members:
+          target.members.append(name)
+    fold_zip_members(cl)
+  if CONSTRAINT_ECHO:
+    cl.constraints = _constraints(text)
+    cl.constraints_source = "regex" if cl.constraints else ""
 
   # 3. sheets and layers named for a single workbook / drawing outside a zip
   xlsx = [d for d in cl.deliverables if d.kind in ("xlsx", "xlsm")]
@@ -296,6 +354,140 @@ def extract(instruction: str, workdir: str, extra_text: str = "") -> Checklist:
   ]
   cl.inputs = [p for p in cl.inputs if not cl.find(p)]
   return cl
+
+
+def _main_zip(zips: list[Deliverable]) -> Deliverable:
+  """The archive the brief gives with a folder (`output/submission.zip`) before one named bare."""
+  for d in zips:
+    if "/" in d.token or d.source != "regex":
+      return d
+  return zips[0]
+
+
+def fold_zip_members(cl: Checklist) -> int:
+  """ZIP_MEMBERS: with a zip deliverable on the checklist, a deliverable the brief names bare (`book.xlsx`,
+  no folder) is a member of that zip, not a file at the task root; a second archive of the same name is the same
+  archive. Paths the brief gives with a folder are left alone. Returns how many deliverables were folded."""
+  zips = [d for d in cl.deliverables if d.kind == "zip"]
+  if not zips:
+    return 0
+  target = _main_zip(zips)
+  keep, folded = [], 0
+  for d in cl.deliverables:
+    bare = bool(d.token) and "/" not in d.token.strip("/")
+    if d is target or not bare or d.kind == "dir" or TEMPLATE_RE.search(d.token):
+      keep.append(d)
+      continue
+    folded += 1
+    if d.kind == "zip":
+      if d.token.rsplit("/", 1)[-1] != target.path.rsplit("/", 1)[-1]:
+        keep.append(d)
+        folded -= 1
+      else:
+        target.merge(d)
+      continue
+    name = d.token
+    if name not in target.members:
+      target.members.append(name)
+    for sheet, cols in d.sheets.items():
+      have = target.sheets.setdefault(sheet if "::" in sheet else f"{name}::{sheet}", [])
+      have += [c for c in cols if c not in have]
+    for layer in d.layers:
+      key = layer if "::" in layer else f"{name}::{layer}"
+      if key not in target.layers:
+        target.layers.append(key)
+  cl.deliverables = keep
+  return folded
+
+
+def _listed_members(text: str) -> list[str]:
+  """ZIP_MEMBERS: member names from a plain list or table under a sentence that says what the zip contains.
+
+  "`output/submission.zip` containing:" followed by "1. `folder/`: ...", "2. `book.xlsx`: ..." or by
+  "- `table.csv` -- ..."; files named in the lead sentence itself ("containing `study.xlsx` and the report");
+  "Write the files and zip them to `x.zip`:" followed by a table; and a table of files ("| `name.ext` |
+  what it is |") under a heading or sentence about what to deliver. A list runs to the next heading; paragraphs
+  between items do not end it. Items that open with anything but a file or folder
+  name are prose and are skipped. A folder keeps its trailing slash.
+  """
+  lines = text.splitlines()
+  found: list[str] = []
+
+  def take(name: str) -> None:
+    if name.startswith("/") or TEMPLATE_RE.search(name) or name.lower().endswith(".zip") or OUTPUT_DIR_RE.search(name):
+      return
+    if name not in found:
+      found.append(name)
+
+  for i, line in enumerate(lines):
+    lead = ZIP_LEAD_RE.search(line)
+    if lead:
+      # the lead sentence may wrap: files named in it, after the "containing" word, up to the first blank line
+      tail = [line[lead.end():]]
+      for nxt in lines[i + 1:i + 6]:
+        if not nxt.strip() or BULLET_RE.match(nxt) or HEADING_RE.match(nxt):
+          break
+        tail.append(nxt)
+      sentence = re.split(r"(?<=[.!?])\s", " ".join(tail))[0]
+      for name in INLINE_MEMBER_RE.findall(sentence):
+        take(name)
+    if lead or ZIP_VERB_RE.search(line):
+      for nxt in lines[i + 1:i + 120]:
+        if HEADING_RE.match(nxt):
+          break
+        lm = LIST_MEMBER_RE.match(nxt) or TABLE_MEMBER_RE.match(nxt)
+        if lm:
+          take(lm.group(1))
+        elif nxt[:1].strip() and not BULLET_RE.match(nxt) and not nxt.startswith("|") and INPUT_CONTEXT_RE.search(nxt) \
+            and not DELIVER_CONTEXT_RE.search(nxt):
+          break  # a paragraph about what is given: a list after it names inputs
+    tm = TABLE_MEMBER_RE.match(line)
+    if tm and tm.group(1) not in found:
+      # a table of files: its heading (or the sentence in front of it) must be about what to deliver
+      context, heading = [], ""
+      for prev in reversed(lines[max(0, i - 40):i]):
+        if prev.lstrip().startswith("|"):
+          continue
+        if HEADING_RE.match(prev):
+          heading = prev
+          break
+        if prev.strip() and len(context) < 6:
+          context.append(prev)
+      about = " ".join(context[:3] + [heading])
+      if DELIVER_CONTEXT_RE.search(about) and not INPUT_CONTEXT_RE.search(heading + " " + " ".join(context[:1])):
+        take(tm.group(1))
+  return found
+
+
+STRONG_RULE_RE = re.compile(
+    r"\b(rather than|must not|not treated as|(?:is|are) not read|no enclosing|at the (?:zip |archive )?root|at the top level|"
+    r"(?:not|must be) formulas?|do not reproduce|never accepted|scores? (?:zero|0)\b)", re.I
+)
+
+
+def _constraints(text: str, limit: int = 6) -> list[str]:
+  """CONSTRAINT_ECHO fallback without the model: sentences of the brief that state a method or format rule
+  ("edit X rather than writing from scratch", "at the zip root", "must not ..."), whole, in the brief's order."""
+  out: list[str] = []
+  for para in re.split(r"\n\s*\n", text):
+    rows = [l.strip() for l in para.splitlines() if l.strip()]
+    if not rows or rows[0].startswith(("#", "|", "```", "    ")) or sum(r.startswith("|") for r in rows) > 1:
+      continue
+    # list items of one paragraph are separate statements; wrapped lines belong to the item above
+    items: list[str] = []
+    for raw, row in zip([l for l in para.splitlines() if l.strip()], rows):
+      if BULLET_RE.match(raw) or not items:
+        items.append(BULLET_RE.sub("", row, count=1))
+      else:
+        items[-1] += " " + row
+    for item in items:
+      for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z`*(])", item):
+        s = sentence.strip()
+        if not 40 <= len(s) <= 320 or not STRONG_RULE_RE.search(s) or re.match(r"(?i)you are (?:working|the)\b", s):
+          continue
+        if s not in out:
+          out.append(s)
+  return out[:limit]
 
 
 def _blocks(lines: list[str], start: int) -> list[str]:
@@ -495,11 +687,15 @@ return ONLY a JSON object (no prose, no code fence) of this shape:
 "layers": ["<DXF layer names>"], "notes": ["<short must-have facts: sections, rows, naming, units, date, signatory>"]}],
  "inputs": ["<paths of files the brief gives you to read>"],
  "key_requirements": ["<each hard requirement, limit or rule the result is checked against, with its number and unit>", ...],
+ "method_constraints": ["<up to 8 sentences copied VERBATIM from the brief that say HOW a deliverable must or must not be \
+made, formatted or packed: e.g. edit the given document rather than write a new one, values not formulas, files at the \
+zip root with no enclosing folder, required stages or sections, a register row for every governing requirement>", ...],
  "graded_by": "<programmatic checks|rubric judge|both|unknown>"}
 Rules: copy paths and names exactly as written (case, underscores, extension). A path relative to the working directory \
 stays relative. A folder the brief says to save files under is a deliverable with format "dir" and a trailing slash. \
 Templates, examples, libraries and records you must READ are inputs, not deliverables. Files inside a zip are members \
-of the zip, not separate deliverables. Keep key_requirements to the 25 most consequential items."""
+of the zip, not separate deliverables: list them in the zip's "members" under the name the brief gives (a folder \
+inside the zip as `name/`), never as a path of their own. Keep key_requirements to the 25 most consequential items."""
 
 
 def merge_model(cl: Checklist, json_text: str) -> int:
@@ -536,6 +732,7 @@ def merge_model(cl: Checklist, json_text: str) -> int:
         layers=[l for l in item.get("layers") or [] if isinstance(l, str)],
         notes=[n for n in item.get("notes") or [] if isinstance(n, str)][:6],
         source="model",
+        token=item["path"].strip().strip("`'\"") if ZIP_MEMBERS else "",
     )
     if cl.find(path) is None:
       added += 1
@@ -554,4 +751,17 @@ def merge_model(cl: Checklist, json_text: str) -> int:
   graded = str(data.get("graded_by") or "")
   if graded and graded != "unknown":
     cl.requirements.insert(0, f"Graded by: {graded}")
-  return added
+  if ZIP_MEMBERS:
+    added -= fold_zip_members(cl)
+    for d in cl.deliverables:
+      if d.kind == "zip":
+        # a member the model gave with the archive's own folder in front, or the archive itself, is not a member
+        d.members = [m for m in dict.fromkeys(x.strip().strip("`") for x in d.members) if m and not m.lower().endswith(".zip")]
+  if CONSTRAINT_ECHO:
+    quoted = [
+        " ".join(c.split())[:320] for c in data.get("method_constraints") or [] if isinstance(c, str) and len(c.strip()) >= 15
+    ]
+    if quoted:
+      cl.constraints = list(dict.fromkeys(quoted))[:MAX_CONSTRAINTS]
+      cl.constraints_source = "model"
+  return max(added, 0)

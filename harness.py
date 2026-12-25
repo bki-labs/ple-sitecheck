@@ -61,6 +61,8 @@ import verify
 CHECKLIST_LLM = os.environ.get("CHECKLIST_LLM", "1") == "1"
 ENG_REVIEW = os.environ.get("ENG_REVIEW", "1") == "1"
 TRIAGE = os.environ.get("TRIAGE", "1") == "1"
+# STARTER_CHECK: a deliverable still identical to the file the task shipped at its path counts as not done (verify.STARTERS)
+STARTER_CHECK = os.environ.get("STARTER_CHECK", "1") == "1"
 MAX_REPAIRS = int(os.environ.get("MAX_REPAIRS", "2"))
 GRACE_TURNS = int(os.environ.get("GRACE_TURNS", "12"))
 # tool-free answers while required deliverables are still missing get this
@@ -133,7 +135,30 @@ STALL_MAX = int(os.environ.get("STALL_MAX", "3"))
 TURN_EXTEND_ROUNDS = int(os.environ.get("TURN_EXTEND_ROUNDS", "0"))
 TURN_EXTEND_TURNS = int(os.environ.get("TURN_EXTEND_TURNS", "40"))
 TURN_EXTEND_TIME_SHARE = float(os.environ.get("TURN_EXTEND_TIME_SHARE", "0.5"))
+# h9 switches (on by default; "0" switches one off for an ablation; analysis: REPORT.md of 2026-12-22):
+#   DRAFT_GATE: at fixed shares of the turn budget (DRAFT_GATE_TURNS) and of the task's time (DRAFT_GATE_TIME) the
+#     harness opens the deliverables itself and tells the model which are missing, empty, corrupt, still the task's
+#     starter stub, or (in an archive) not packed; under WRAP_UP_MINUTES it repeats that every turn. The h8 checks
+#     ran only when the model answered without a tool or at MAX_TURNS, which a slow run never reaches.
+#   STARTER_GATE: starter files are named in the opening checklist and an UNCHANGED starter blocks a finish like a
+#     missing file (needs STARTER_CHECK).
+#   ARCHIVE_REPACK: verify reports archive entries older than the loose file next to them (STALE) and members that
+#     are on disk but not packed; at the turn budget and at the end of the run the harness packs them itself.
+#   THIN_CHECK: a document far too small to be the finished deliverable is reported as THIN (once per file).
+#   TURN_EXTEND_PROPORTIONAL: an extension is sized to the time that is left at the run's own pace (at most
+#     TURN_EXTEND_MAX turns) and is granted while TURN_EXTEND_MIN_SHARE of the time remains.
+#   (checklist.py: ZIP_MEMBERS, CONSTRAINT_ECHO)
+DRAFT_GATE = os.environ.get("DRAFT_GATE", "1") == "1"
+DRAFT_GATE_TURNS = [float(x) for x in os.environ.get("DRAFT_GATE_TURNS", "0.25,0.5,0.75").split(",") if x.strip()]
+DRAFT_GATE_TIME = [float(x) for x in os.environ.get("DRAFT_GATE_TIME", "0.25,0.5,0.7").split(",") if x.strip()]
+STARTER_GATE = os.environ.get("STARTER_GATE", "1") == "1"
+ARCHIVE_REPACK = os.environ.get("ARCHIVE_REPACK", "1") == "1"
+THIN_CHECK = os.environ.get("THIN_CHECK", "1") == "1"
+TURN_EXTEND_PROPORTIONAL = os.environ.get("TURN_EXTEND_PROPORTIONAL", "1") == "1"
+TURN_EXTEND_MAX = int(os.environ.get("TURN_EXTEND_MAX", str(2 * TURN_EXTEND_TURNS)))
+TURN_EXTEND_MIN_SHARE = float(os.environ.get("TURN_EXTEND_MIN_SHARE", "0.15"))
 verify.LAYER_ENTITIES = DXF_LAYER_CHECK
+verify.THIN_CHECK = THIN_CHECK
 
 SYSTEM = """You are a senior engineer (civil/structural/mechanical/electrical as the task needs) with site experience, \
 working on one engineering task inside a Linux container. Your tools act inside that container: bash (starts in \
@@ -322,6 +347,23 @@ have {extra} more turns (extension {n} of {max}). The harness opened your delive
 Use the turns in this order: 1. make sure every required deliverable is on disk at exactly its path, complete, and \
 (for an archive) re-packed from the latest files; 2. fix the problems listed above; 3. finish the step you were on. \
 Then answer without a tool call with your final summary. Do not start optional new work."""
+DRAFT_GATE_OPEN = """
+[harness checkpoint ({label}): the harness opened the deliverable paths just now. NOT DELIVERED YET:
+{issues}
+Stop reading and analysing. Your next tool calls must write a complete first version of each item above at exactly \
+its path (provisional values are acceptable; an archive holds every member, packed again after each change), confirm \
+it exists, and only then go back to improving it in place. A run that ends without these files scores zero.{other}{rules}]"""
+DRAFT_GATE_OK = """
+[harness checkpoint ({label}): every deliverable is on disk and parses.{other}{rules}
+Keep improving the content in place, and re-pack an archive after every change to a file inside it.]"""
+DRAFT_GATE_WRAP = """
+[harness: {minutes} minutes left and still NOT DELIVERED:
+{issues}
+Write these now, in their simplest complete form, before anything else.]"""
+STARTER_NOTE = (
+    "a starter file of the task is at this path now ({size} bytes): it counts as NOT delivered until you replace it"
+    " with your own result"
+)
 _INTENT_RE = re.compile(
     r"^(?:now[, ]+|next[, ]+|ok(?:ay)?[,.]? +|so[, ]+|first[, ]+|then[, ]+)*"
     r"(?:let me|let's|i'll|i will|i need to|i am going to|i'm going to|i should|time to)\b", re.I
@@ -386,6 +428,15 @@ class SiteHooks(engine.Hooks):
     self.extends = 0
     self.total_time = session.time_left()
     self.assembled: list[str] = []
+    # h9 DRAFT_GATE: the checkpoints already passed (turn shares, time shares), whether the last one found
+    # something not delivered, whether the wrap-up check ran, and the gate's log for the tests
+    self.gate_turn_idx = 0
+    self.gate_time_idx = 0
+    self.gate_open = False
+    self.gate_wrapped = False
+    self.gates = 0
+    # THIN_CHECK: the files already reported as thin (each is reported once)
+    self.flagged_thin: set[str] = set()
 
   def on_tool(self, name: str, args: dict[str, Any], result: str) -> None:
     self.tools_since_gate += 1
@@ -413,13 +464,16 @@ class SiteHooks(engine.Hooks):
         await self.session.log(f"stall: announced step without a tool call ({self.stalls}/{STALL_MAX}) at turn {turn}")
         return STALL_PROMPT.format(tail=tail)
     report = await verify.verify(self.session, self.cl)
+    if ARCHIVE_REPACK:
+      await verify.archive_state(self.session, self.cl, report)
+    self._thin_once(report)
     self.last_report = report
     self.session.final_message = compose_final(text, report)
     await self.session.log(
         f"verify: {len(report.ok)} ok, {len(report.issues)} issues after turn {turn}"
     )
     ok = ("Checked: " + "; ".join(report.ok[:8])) if report.ok else ""
-    blocking = [i for i in report.issues if i.startswith(("MISSING", "EMPTY", "CORRUPT"))]
+    blocking = blocking_issues(report)
     if blocking and STALL_NUDGE and self.continues >= MAX_CONTINUES and self.tools_since_continue > 0 \
         and self.continue_total < 6 * MAX_CONTINUES:
       # the model is still working between the nudges: giving up now ends the run with nothing on disk
@@ -446,13 +500,13 @@ class SiteHooks(engine.Hooks):
       self.repairs += 1
       return VERIFY_FEEDBACK.format(
           ok=ok, issues="\n".join(f"- {i}" for i in report.issues[:12])
-      )
+      ) + self._rules()
     if ENG_REVIEW and not self.reviewed and self._time_for_review():
       self.reviewed = True
       readback = self._readback(report)
       if readback:
         await self.session.log(f"readback: {readback.count(chr(10))} line(s) in front of the review prompt")
-      return (await self._notes_preface()) + readback + REVIEW_PROMPT.format(ok=ok)
+      return (await self._notes_preface()) + readback + REVIEW_PROMPT.format(ok=ok) + self._rules()
     if FINISH_GATE and self.gate_passes < FINISH_GATE_PASSES and self.tools_since_gate > 0 and self._gate_open(turn):
       self.gate_passes += 1
       self.tools_since_gate = 0
@@ -464,6 +518,76 @@ class SiteHooks(engine.Hooks):
           n=self.gate_passes, max=FINISH_GATE_PASSES,
       ) + ("\n\n" + self._readback(report).rstrip() if READBACK else "")
     return None
+
+  def _rules(self) -> str:
+    """CONSTRAINT_ECHO: the brief's method/format rules, shown again with every checkpoint and verify round."""
+    block = self.cl.constraints_block() if checklist_mod.CONSTRAINT_ECHO else ""
+    return ("\n\n" + block) if block else ""
+
+  def _thin_once(self, report: verify.Report) -> None:
+    """THIN is advice: each file is reported once, so a short file the brief wants short costs one round at most."""
+    keep = []
+    for issue in report.issues:
+      if issue.startswith(verify.THIN + ":"):
+        key = issue.split(": ", 2)[1] if issue.count(": ") >= 2 else issue
+        if key in self.flagged_thin:
+          continue
+        self.flagged_thin.add(key)
+      keep.append(issue)
+    report.issues[:] = keep
+
+  def _gate_due(self, turn: int, left: float | None) -> str:
+    """The checkpoint reached at this turn ("" when none): a share of the turn budget, a share of the task's
+    time, the start of the wrap-up window, or every turn inside it while something is still not delivered."""
+    label = ""
+    while self.gate_turn_idx < len(DRAFT_GATE_TURNS) and turn >= DRAFT_GATE_TURNS[self.gate_turn_idx] * engine.MAX_TURNS:
+      self.gate_turn_idx += 1
+      label = f"turn {turn}"
+    if left is not None and self.total_time:
+      used = 1 - left / self.total_time
+      while self.gate_time_idx < len(DRAFT_GATE_TIME) and used >= DRAFT_GATE_TIME[self.gate_time_idx]:
+        self.gate_time_idx += 1
+        label = f"{used:.0%} of the time used, turn {turn}"
+      if left < WRAP_UP_MINUTES * 60 and (self.gate_open or not self.gate_wrapped):
+        self.gate_wrapped = True
+        label = label or "wrap-up"
+    return label
+
+  async def checkpoint(self, turn: int, left: float | None) -> str:
+    """DRAFT_GATE: opens the deliverables at each checkpoint and demands the ones that are not there."""
+    if not DRAFT_GATE or not self.cl.deliverables:
+      return ""
+    label = self._gate_due(turn, left)
+    if not label:
+      return ""
+    try:
+      report = await verify.verify(self.session, self.cl)
+      if ARCHIVE_REPACK:
+        await verify.archive_state(self.session, self.cl, report)
+    except taskbridge.TaskError as exc:
+      await self.session.log(f"draft gate: could not check at {label}: {exc}")
+      return ""
+    self.gates += 1
+    open_ = verify.not_delivered(report)
+    self.gate_open = bool(open_)
+    rest = [i for i in report.issues if i not in open_ and not i.startswith((verify.UNSOURCED, verify.VALUES))]
+    await self.session.log(
+        f"draft gate: {label}: {len(open_)} not delivered, {len(rest)} other finding(s), {len(report.ok)} ok"
+        + ("; " + "; ".join(i[:110] for i in open_[:4]) if open_ else "")
+    )
+    if label == "wrap-up" and self.gates > 1:
+      if not open_:
+        return ""
+      return DRAFT_GATE_WRAP.format(
+          minutes=int(left // 60) if left is not None else "few", issues="\n".join(f"- {i}" for i in open_[:8])
+      )
+    other = (
+        "\nOther findings so far, which the grader would also see:\n" + "\n".join(f"- {i}" for i in rest[:6])
+    ) if rest else ""
+    rules = self._rules().replace("\n\n", "\n", 1)
+    if open_:
+      return DRAFT_GATE_OPEN.format(label=label, issues="\n".join(f"- {i}" for i in open_[:10]), other=other, rules=rules)
+    return DRAFT_GATE_OK.format(label=label, other=other, rules=rules)
 
   def _readback(self, report: verify.Report) -> str:
     """READBACK: the model's own numbers in front of the review and second-pass prompts."""
@@ -524,7 +648,7 @@ class SiteHooks(engine.Hooks):
     report = await self._verify_salvaged()
     self.last_report = report
     self.session.final_message = compose_final(self.session.final_message, report)
-    blocking = [i for i in report.issues if i.startswith(("MISSING", "EMPTY", "CORRUPT"))]
+    blocking = blocking_issues(report)
     if blocking and can_grace:
       self.graced = True
       await self.session.log(f"budget: {len(blocking)} deliverables missing at turn {turn}; granting {GRACE_TURNS} turns")
@@ -533,29 +657,48 @@ class SiteHooks(engine.Hooks):
       return 0, None
     share = (left / self.total_time) if left is not None and self.total_time else None
     open_issues = [i for i in report.issues if not i.startswith(verify.UNSOURCED)]
-    if not open_issues and (share is None or share < TURN_EXTEND_TIME_SHARE):
+    floor = TURN_EXTEND_MIN_SHARE if TURN_EXTEND_PROPORTIONAL else TURN_EXTEND_TIME_SHARE
+    if not open_issues and (share is None or share < floor):
       return 0, None
+    grant = self._extension(turn, left)
     self.extends += 1
     await self.session.log(
-        f"budget: extension {self.extends}/{TURN_EXTEND_ROUNDS} at turn {turn}: {TURN_EXTEND_TURNS} turns,"
+        f"budget: extension {self.extends}/{TURN_EXTEND_ROUNDS} at turn {turn}: {grant} turns,"
         f" {len(open_issues)} open finding(s), time left {'n/a' if share is None else f'{share:.0%}'}"
     )
-    return TURN_EXTEND_TURNS, EXTEND_PROMPT.format(
-        minutes=int(left // 60) if left is not None else "many", extra=TURN_EXTEND_TURNS, n=self.extends,
+    return grant, EXTEND_PROMPT.format(
+        minutes=int(left // 60) if left is not None else "many", extra=grant, n=self.extends,
         max=TURN_EXTEND_ROUNDS, ok=("Checked: " + "; ".join(report.ok[:8]) + ".") if report.ok else "",
         issues=("Problems it found, which the grader would also see:\n" + "\n".join(f"- {i}" for i in open_issues[:12]))
         if open_issues else "It found no problem in the files' shape; the open work is the engineering content.",
     ) + ("\n" + "\n".join(f"[harness: {n}. Check that archive and re-pack it after any change.]" for n in self.assembled[-2:])
          if self.assembled else "")
 
+  def _extension(self, turn: int, left: float | None) -> int:
+    """TURN_EXTEND_PROPORTIONAL: the turns that fit in 85 % of the time left at this run's pace so far, between 10
+    and TURN_EXTEND_MAX; TURN_EXTEND_TURNS when the pace is unknown or the switch is off."""
+    if not TURN_EXTEND_PROPORTIONAL or left is None or not self.total_time or turn <= 0:
+      return TURN_EXTEND_TURNS
+    used = self.total_time - left
+    if used <= 0:
+      return TURN_EXTEND_TURNS
+    return max(10, min(TURN_EXTEND_MAX, int(0.85 * left / (used / turn))))
+
   async def _verify_salvaged(self) -> verify.Report:
-    """verify(); with ARCHIVE_SALVAGE a missing archive whose members are on disk is packed first."""
+    """verify(); with ARCHIVE_SALVAGE a missing archive whose members are on disk is packed first; with
+    ARCHIVE_REPACK an archive that lacks a member lying on disk, or holds an older copy of one, is packed again."""
     report = await verify.verify(self.session, self.cl)
     if ARCHIVE_SALVAGE and report.issues:
       notes = await verify.assemble_archives(self.session, self.cl, report)
       if notes:
         self.assembled += notes
         report = await verify.verify(self.session, self.cl)
+    if ARCHIVE_REPACK:
+      notes = await verify.archive_state(self.session, self.cl, report, apply=True)
+      if notes:
+        self.assembled += notes
+        report = await verify.verify(self.session, self.cl)
+    self._thin_once(report)
     return report
 
   def _time_for_review(self) -> bool:
@@ -591,6 +734,13 @@ class SiteHooks(engine.Hooks):
           " then answer without a tool call with your final summary.]"
       )
     return ("\n" + "\n".join(notes)) if notes else ""
+
+
+def blocking_issues(report: verify.Report) -> list[str]:
+  """Findings that mean a deliverable is not there at all: they send the model back to work without using a repair
+  round. A member missing from an existing archive is a repair finding; an unchanged starter blocks (STARTER_GATE)."""
+  prefixes = ("MISSING", "EMPTY", "CORRUPT") + (("UNCHANGED",) if STARTER_GATE else ())
+  return [i for i in report.issues if i.startswith(prefixes) and not i.startswith(verify.IN_ZIP)]
 
 
 _HARNESS_BLOCK_RE = re.compile(
@@ -731,12 +881,30 @@ async def solve(session: taskbridge.Session) -> str:
   await session.log(
       f"checklist: {len(cl.deliverables)} deliverables: " + ", ".join(d.path for d in cl.deliverables)[:1500]
   )
+  members = [f"{d.path.rsplit('/', 1)[-1]}: {', '.join(d.members)}" for d in cl.deliverables if d.members]
+  if members or cl.constraints:
+    await session.log(
+        f"checklist: zip members {'; '.join(members)[:600] or 'none'}; {len(cl.constraints)} method rule(s)"
+        f" ({cl.constraints_source or 'none'})"
+    )
   if VERIFY_TEMPLATE and files:
     paired = checklist_mod.match_templates(cl, files)
     await session.log(
         f"templates: {paired} deliverable(s) paired with a template: "
         + "; ".join(f"{k or d.path.rsplit('/', 1)[-1]} <- {t.rsplit('/', 1)[-1]}" for d in cl.deliverables for k, t in d.templates.items())[:800]
     )
+  if STARTER_CHECK:
+    try:
+      starters = await verify.snapshot_starters(session, cl)
+      if starters:
+        await session.log(f"starter check: {len(starters)} deliverable(s) exist at start: " + ", ".join(starters)[:600])
+      if STARTER_GATE:
+        for path in starters:
+          d = cl.find(path)
+          if d is not None:
+            d.notes.insert(0, STARTER_NOTE.format(size=verify.STARTER_SIZES.get(path, 0)))
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await session.log(f"starter check failed: {exc}")
   notes_path = notes_path_for(cl) if NOTES_PHASE else ""
 
   left = session.time_left()

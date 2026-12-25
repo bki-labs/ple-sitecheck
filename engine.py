@@ -1119,6 +1119,10 @@ class Hooks:
     """Text appended to the newest tool result (progress nudges)."""
     return ""
 
+  async def checkpoint(self, turn: int, left: float | None) -> str:
+    """Awaited after each turn's tool calls; text appended to the newest tool result (may read the task's files)."""
+    return ""
+
   def on_tool(self, name: str, args: dict[str, Any], result: str) -> None:
     """Sees every tool call the model made, with its result (no reply)."""
 
@@ -1343,6 +1347,7 @@ class Agent:
       self.messages[-1]["content"] += note + self.hooks.after_tools(
           self.turn, left
       )
+      self.messages[-1]["content"] += await self.hooks.checkpoint(self.turn, left)
       if self.prompt_tokens > max(self.compact_at(), self.compact_after):
         await self.compact()
 

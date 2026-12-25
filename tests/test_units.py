@@ -88,6 +88,9 @@ def make_docx() -> bytes:
 
 
 async def main() -> int:
+  # these regressions pin the h8 behaviour; the h9 switches that change it have their own tests, not published
+  harness.TURN_EXTEND_PROPORTIONAL = False
+  verify.THIN_CHECK = False
   # 1. thought blocks never reach the answer or the stored history
   check(engine.visible("<thought>plan plan</thought>I'll read the criteria.") == "I'll read the criteria.", "visible() strips <thought>")
   check(engine.visible("<thinking>x</thinking>") == "", "visible() strips <thinking> to empty")

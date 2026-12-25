@@ -33,6 +33,21 @@ import taskbridge
 
 MIN_TEXT_CHARS = 300
 MIN_DOC_CHARS = 400
+# h9 THIN_CHECK (set by the harness): a document that parses but is far too small to be the finished deliverable is
+# reported as THIN (advice to expand it, never a blocker): Word/PDF text under THIN_DOC_CHARS, md/txt under
+# THIN_TEXT_CHARS characters.
+THIN_CHECK = False
+THIN_DOC_CHARS = 1500
+THIN_TEXT_CHARS = 800
+THIN = "THIN"
+# what the draft gate (harness.py) counts as "not delivered yet"
+NOT_DELIVERED = ("MISSING", "EMPTY", "CORRUPT", "UNCHANGED", "PLACEHOLDER", "STALE")
+IN_ZIP = "MISSING in zip"
+
+
+def not_delivered(report: "Report") -> list[str]:
+  """The findings that mean a deliverable (or a zip member) is not on disk as the model's own work."""
+  return [i for i in report.issues if i.startswith(NOT_DELIVERED)]
 
 # A deliverable the model never produced is replaced, at the very end of a
 # failed run, by a file that says so. It carries no engineering content (no
@@ -72,6 +87,36 @@ class Report:
   @property
   def passed(self) -> bool:
     return not self.issues
+
+
+# STARTER_CHECK: hashes of deliverables that already existed when the run
+# started (a starter/template file the task ships at the output path). A
+# deliverable still byte-identical to its starter is reported as UNCHANGED,
+# so the harness does not take the task's own placeholder for finished work.
+# Filled by snapshot_starters(); empty when the check is off.
+STARTERS: dict[str, str] = {}
+STARTER_SIZES: dict[str, int] = {}
+
+
+async def snapshot_starters(session: taskbridge.Session, cl: Any) -> list[str]:
+  """Records the sha256 of every file deliverable that exists at the start."""
+  import base64, hashlib  # pylint: disable=g-import-not-at-top,multiple-imports
+  found = []
+  for d in cl.deliverables:
+    if d.kind == "dir" or d.path.endswith("/"):
+      continue
+    STARTERS.pop(d.path, None)  # a hash left by an earlier task of this process
+    STARTER_SIZES.pop(d.path, None)
+    try:
+      result = await session.read_result(d.path)
+    except taskbridge.TaskError:
+      continue
+    if not result.get("ok") or result.get("truncated") or not int(result.get("size") or 0):
+      continue
+    STARTERS[d.path] = hashlib.sha256(base64.b64decode(result.get("content_b64") or "")).hexdigest()
+    STARTER_SIZES[d.path] = int(result.get("size") or 0)
+    found.append(d.path)
+  return found
 
 
 # DXF_LAYER_CHECK (variant D): a required drawing layer counts when entities
@@ -258,6 +303,194 @@ async def assemble_archives(session: taskbridge.Session, cl: Any, report: Report
   return notes
 
 
+# h9 ARCHIVE_REPACK: a real archive exists but lacks a member whose file is on disk, or holds an older copy of a
+# file that was rewritten next to it afterwards. Runs inside the task container; knows only the archive path and the
+# member names the brief lists. With "apply" false it only reports. Entries already in the archive are kept as they
+# are, except a stale one, which is replaced by the newer file of the same name in the archive's own folder.
+_REPACK_SCRIPT = r"""
+import json, os, sys, zipfile, zlib
+spec = json.loads(sys.argv[1])
+target, members, roots, apply = spec["path"], spec["members"], spec["roots"], spec["apply"]
+out = {"added": {}, "refreshed": {}, "skipped": "", "applied": False}
+try:
+    zf = zipfile.ZipFile(target)
+    infos = [i for i in zf.infolist() if not i.is_dir()]
+except Exception as exc:
+    out["skipped"] = "no readable archive: %s" % type(exc).__name__
+    print(json.dumps(out)); sys.exit(0)
+names = [i.filename for i in infos]
+if "PLACEHOLDER_README.txt" in names:
+    out["skipped"] = "placeholder archive"
+    print(json.dumps(out)); sys.exit(0)
+home = os.path.dirname(os.path.abspath(target))
+zmtime = os.path.getmtime(target)
+SKIP = {"proc", "sys", "dev", "node_modules", ".git", "__pycache__", "site-packages", "dist-packages", ".venv", "venv"}
+def usable(path):
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0 and os.path.abspath(path) != os.path.abspath(target)
+    except OSError:
+        return False
+want = {}
+for m in members:
+    if m.endswith("/"):
+        if any(n.startswith(m) or ("/" + m) in ("/" + n) for n in names):
+            continue
+        for r in [home] + roots:
+            d = os.path.join(r, m.rstrip("/"))
+            if os.path.isdir(d):
+                got = 0
+                for base, dirs, files in os.walk(d):
+                    dirs[:] = [x for x in dirs if x not in SKIP]
+                    for f in sorted(files):
+                        p = os.path.join(base, f)
+                        if usable(p) and got < 500 and not f.startswith("."):
+                            out["added"][m + os.path.relpath(p, d).replace(os.sep, "/")] = p
+                            got += 1
+                if got:
+                    break
+    elif m not in names and not any(n.endswith("/" + m) for n in names):
+        want[os.path.basename(m).lower()] = m
+if want:
+    best, seen = {}, 0
+    for r in [home] + roots:
+        for base, dirs, files in os.walk(r):
+            dirs[:] = [x for x in dirs if x not in SKIP]
+            seen += len(files)
+            if seen > 200000:
+                break
+            for f in files:
+                m = want.get(f.lower())
+                p = os.path.join(base, f)
+                if m and usable(p):
+                    rank = (os.path.abspath(base) == home, os.path.getmtime(p))
+                    if m not in best or rank > best[m][0]:
+                        best[m] = (rank, p)
+    for m, (_, p) in best.items():
+        out["added"][m] = p
+lead = os.path.basename(home) + "/"
+for i in infos:
+    n = i.filename
+    loose = os.path.join(home, n[len(lead):] if n.startswith(lead) else n)
+    if not usable(loose) or os.path.getmtime(loose) <= zmtime + 1:
+        continue
+    crc = 0
+    with open(loose, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            crc = zlib.crc32(chunk, crc)
+    if (crc & 0xFFFFFFFF) != i.CRC:
+        out["refreshed"][n] = loose
+size = sum(os.path.getsize(p) for p in list(out["added"].values()) + list(out["refreshed"].values()))
+if apply and (out["added"] or out["refreshed"]) and size <= spec["max_bytes"]:
+    tmp = target + ".repacking"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as new:
+        for i in zf.infolist():
+            if i.filename not in out["refreshed"] and i.filename not in out["added"]:
+                new.writestr(i, zf.read(i.filename), zipfile.ZIP_DEFLATED)
+        for n, p in sorted(list(out["added"].items()) + list(out["refreshed"].items())):
+            new.write(p, n)
+    zf.close()
+    os.replace(tmp, target)
+    out["applied"] = True
+print(json.dumps(out))
+"""
+
+
+def repack_command(path: str, members: list[str], roots: list[str], apply: bool) -> str:
+  """The shell command that checks (and with `apply` updates) the archive at `path` against the files on disk."""
+  import json  # pylint: disable=g-import-not-at-top
+  spec = {"path": path, "members": list(members), "roots": list(roots), "apply": bool(apply), "max_bytes": ASSEMBLE_MAX_BYTES}
+  return f"python3 -c {_q(_REPACK_SCRIPT)} {_q(json.dumps(spec))}"
+
+
+async def archive_state(session: taskbridge.Session, cl: Any, report: Report, apply: bool = False) -> list[str]:
+  """ARCHIVE_REPACK: compares each existing zip deliverable with the files on disk.
+
+  Without `apply`: adds a STALE finding to `report` for every entry whose file was rewritten next to the archive
+  after it was packed, and says where a member missing from the archive lies on disk. With `apply`: packs those files
+  into the archive and returns one note per archive (the caller verifies again).
+  """
+  import json  # pylint: disable=g-import-not-at-top
+  notes = []
+  for d in cl.deliverables:
+    if d.kind != "zip":
+      continue
+    if any(i.startswith(("MISSING: " + d.path, "EMPTY: " + d.path, "PLACEHOLDER: " + d.path, "CORRUPT: " + d.path)) for i in report.issues):
+      continue  # no archive to update: assemble_archives' case
+    roots = []
+    for r in (getattr(cl, "base", ""), getattr(cl, "workdir", "")):
+      if r and r != "/" and not any(r == q or r.startswith(q.rstrip("/") + "/") for q in roots):
+        roots.append(r)
+    try:
+      res = await session.exec(repack_command(d.path, d.members, roots, apply), timeout_sec=120)
+      out = json.loads((res.get("output") or "").strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError, AttributeError):
+      continue
+    added, refreshed = out.get("added") or {}, out.get("refreshed") or {}
+    if not added and not refreshed:
+      continue
+    name = d.path.rsplit("/", 1)[-1]
+    if apply:
+      if not out.get("applied"):
+        continue
+      note = (
+          f"{name} was re-packed by the harness from the files the model had written ("
+          + "; ".join(
+              ([f"added {', '.join(sorted(added)[:10])}"] if added else [])
+              + ([f"replaced the older copy of {', '.join(sorted(refreshed)[:10])}"] if refreshed else [])
+          ) + ")"
+      )
+      notes.append(note)
+      await session.log("repack: " + note)
+      continue
+    for m, path in sorted(added.items()):
+      key = m.split("/", 1)[0] + "/" if "/" in m else m
+      hit = [k for k, i in enumerate(report.issues) if i.startswith(IN_ZIP) and f"`{key}`" in i and "it is on disk" not in i]
+      where = f" (it is on disk at {path}: pack it into the archive)"
+      if hit:
+        report.issues[hit[0]] += where
+      elif not any(i.startswith(IN_ZIP) and f"`{key}`" in i for i in report.issues):
+        report.issues.append(f"{IN_ZIP}: {d.path} lacks `{m}`" + where)
+    for m, path in sorted(refreshed.items())[:8]:
+      report.issues.append(
+          f"STALE: {d.path} holds an older `{m}` than {path}, which was rewritten after the archive was packed;"
+          " only the archive is graded: re-pack it"
+      )
+  return notes
+
+
+def member_state(m: str, root: list[str], nested: list[str]) -> tuple[str, str]:
+  """Whether the archive holds member `m`: ("ok" | "nested" | "near" | "missing", the entry that decided it).
+
+  A folder member (`folder/`) is there when any entry lies under it. A name the brief gives as a pattern for several
+  files (`NAME_P.xlsx` "for each P") is there when two or more root entries of that format share most of its
+  stem; one near miss is reported so a renamed file is not taken for the member.
+  """
+  if m.endswith("/"):
+    hit = [n for n in nested if n.startswith(m)]
+    if hit:
+      return "ok", hit[0]
+    deep = [n for n in nested if ("/" + m) in ("/" + n)]
+    return ("nested", deep[0]) if deep else ("missing", "")
+  if m in root or m in nested:
+    return "ok", m
+  deep = [n for n in nested if n.endswith("/" + m)]
+  if deep:
+    return "nested", deep[0]
+  stem, _, ext = m.rpartition(".")
+  need = max(4, int(0.6 * len(stem) + 0.999))
+  near = []
+  for n in root:
+    nstem, _, next_ = n.rpartition(".")
+    if next_.lower() != ext.lower() or not stem:
+      continue
+    common = len(posixpath.commonprefix([stem.lower(), nstem.lower()]))
+    if common >= need:
+      near.append(n)
+  if len(near) >= 2:
+    return "ok", near[0]
+  return ("near", near[0]) if near else ("missing", "")
+
+
 def is_placeholder(info: dict[str, Any]) -> bool:
   """Whether a parsed deliverable is one of our placeholders."""
   kind = info.get("kind")
@@ -297,6 +530,14 @@ async def verify(session: taskbridge.Session, cl: Any) -> Report:
       continue
     import base64  # pylint: disable=g-import-not-at-top
     data = base64.b64decode(result.get("content_b64") or "")
+    if d.path in STARTERS:
+      import hashlib  # pylint: disable=g-import-not-at-top
+      if hashlib.sha256(data).hexdigest() == STARTERS[d.path]:
+        issues.append(
+            f"UNCHANGED: {d.path} is still byte-identical to the file the task started with"
+            " (a starter/template, not your result); write your own content to it"
+        )
+        continue
     _check_bytes(d.path, data, d, issues, ok, templates=templates, report=report)
   report.issues, report.ok = issues, ok
   return report
@@ -402,7 +643,7 @@ async def _check_dir(session: taskbridge.Session, path: str, issues: list[str], 
   if new_files:
     ok.append(f"{path}: {len(new_files)} file(s) written during this run, e.g. {new_files[:5]}")
   elif total.strip() == "0":
-    issues.append(f"{path}: the deliverable folder is empty")
+    issues.append(f"EMPTY: {path}: the deliverable folder is empty")
   else:
     ok.append(f"{path}: folder holds {total.strip()} files (none detectably new)")
 
@@ -439,16 +680,20 @@ def _check_bytes(
       pass
   if kind == "zip":
     root = info["root"]
+    folders = [m for m in d.members if m.endswith("/")]
     for m in d.members:
-      if m in root:
+      state, entry = member_state(m, root, info["nested"])
+      if state == "ok":
         continue
-      nested = [n for n in info["nested"] if n.endswith("/" + m)]
-      if nested:
-        issues.append(f"{label}: `{m}` is at `{nested[0]}` but the brief wants it at the zip ROOT")
+      if state == "nested":
+        issues.append(f"{label}: `{m}` is at `{entry}` but the brief wants it at the zip ROOT")
+      elif state == "near":
+        issues.append(f"{IN_ZIP}: {label}: zip lacks required member `{m}` (it holds `{entry}`: check the name against the brief)")
       else:
-        issues.append(f"{label}: zip lacks required member `{m}`")
+        issues.append(f"{IN_ZIP}: {label}: zip lacks required member `{m}`")
     zf = info["zip"]
-    for name in root:
+    # root entries, and the files under a folder the brief asks for inside the zip (`folder/`)
+    for name in root + [n for n in info["nested"] if any(n.startswith(f) for f in folders)][:60]:
       sub = _member_spec(d, name)
       try:
         _check_bytes(
@@ -497,6 +742,12 @@ def _check_bytes(
   if kind == "docx":
     if info["chars"] < MIN_DOC_CHARS:
       issues.append(f"{label}: Word document has only {info['chars']} characters of text")
+    elif THIN_CHECK and info["chars"] < THIN_DOC_CHARS:
+      issues.append(
+          f"{THIN}: {label}: the Word document holds only {info['chars']} characters of text ({len(data)} bytes); a finished"
+          " section, memo or report is normally several times longer. Check it against what the brief asks it to contain"
+          " and expand it (if the brief has you edit a given document, the result keeps that document's text)"
+      )
     if info["placeholders"]:
       issues.append(f"{label}: template placeholders left unfilled: {info['placeholders'][:6]}")
     ok.append(f"{label}: Word document, {info['paragraphs']} paragraphs, {info['tables']} tables, {info['chars']} chars")
@@ -506,6 +757,8 @@ def _check_bytes(
       issues.append(f"{label}: PDF has no pages")
     elif info["chars"] < 20:
       issues.append(f"{label}: PDF has no text layer (a judge extracts text; render text, not only images)")
+    elif THIN_CHECK and info["chars"] < THIN_TEXT_CHARS:
+      issues.append(f"{THIN}: {label}: the PDF holds only {info['chars']} characters of text; check it against what the brief asks it to contain")
     ok.append(f"{label}: PDF, {info['pages']} pages")
     return
   if kind == "ifc":
@@ -558,6 +811,11 @@ def _check_bytes(
   if kind == "text":
     if info["chars"] < MIN_TEXT_CHARS and parsers.ext_of(path) in ("md", "txt"):
       issues.append(f"{label}: only {info['chars']} characters; a narrative deliverable this short will not satisfy a judge")
+    elif THIN_CHECK and info["chars"] < THIN_TEXT_CHARS and parsers.ext_of(path) in ("md", "txt"):
+      issues.append(
+          f"{THIN}: {label}: only {info['chars']} characters; check it against every point the brief asks this document to"
+          " cover and expand it unless the brief asks for a short note"
+      )
     ok.append(f"{label}: text, {info['lines']} lines")
     return
   ok.append(f"{label}: {kind}, {len(data)} bytes")
@@ -611,7 +869,7 @@ def summary_lines(report: Report) -> str:
     lines.append("Files delivered (opened and parsed by the harness after the run):")
     lines += [f"- {line}" for line in report.ok[:20]]
   # provenance findings are advice to the model, not a verdict on the files
-  gaps = [i for i in report.issues if not i.startswith((UNSOURCED, VALUES))]
+  gaps = [i for i in report.issues if not i.startswith((UNSOURCED, VALUES, THIN))]
   if gaps:
     lines.append("Known gaps at the end of the run:")
     lines += [f"- {line}" for line in gaps[:10]]
