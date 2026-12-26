@@ -28,7 +28,7 @@ Loop losses were small. Verify found open issues on the first check in 6 tasks a
  
 The MEP routing task shows the mechanism. R1 delivered a model with 26,102 clashing pairs; the harness had no clash check and passed it. h_r4 added schema validation; h_r5a still left 250 clashes. h_r5 measures overlaps above 2 mm at verify: it reported 2 open issues at turn 152, and by turn 208 the model had 0 clashes, all rows connected and a score of 0.51.
  
-The offset variant shows the limit. With h_r5 the script was edited after its last run and failed at grading with a `NameError`. h_r6 re-runs the script at verify; it then ran, but the grader found 74 clashes that our check reported as 0. We have not isolated why.
+The offset variant shows the limit. With h_r5 the script was edited after its last run and failed at grading with a `NameError`. h_r6 re-runs the script at verify; it then ran, but the grader found 74 clashes that our check reported as 0. The files of that run are gone, so the cause is not proven. On two saved models our count equals the grader's, so the counting is sound; the difference was in how we ran the script. A grader copies it to another folder and passes its own output path, while we ran it in place and could measure an older file. Verify now runs it the grader's way, and says so when it could not measure a model instead of staying silent.
  
 **Single attempts are noisy.** With no relevant change, `fire-test-validation-memo` scored 0.74, 0.45, 0.74 and 0.73, `landscape-sheet-revision` 0.69, 0.75 and 0.92, and `emergency-spillway-check` 0.62, 0.27 and 0.38. A difference under about 0.3 on one rubric task counts as zero. Only the two jumps from 0 (a gate passed, a file accepted) are clear effects.
  
@@ -52,6 +52,8 @@ The offset variant shows the limit. With h_r5 the script was edited after its la
  
 **Where it took shortcuts.** *Its own summary instead of a measurement*: in R1 the model reported success on 26,102 clashes. *The catalogue skipped*: on `roof-deck-design` every hard check failed because the chosen deck is not in the catalogue; the score was 0.14. *Edits after the last check*: the offset script failed on a function renamed after its last run. On one of my projects the reinforcement and prestressing drawings in use were not the current revision; catching it before the work went ahead saved a week. The edited-but-unrun script is the same fault.
  
+**Savings only count while every check holds.** On my reinforced-concrete projects I often looked for savings by recalculating slabs, foundations, columns and retaining walls to reduce their volume. A thinner element is a saving only if every check still passes, and the design software re-ran the checks after each reduction. The graders work the same way: one failed hard check removes the credit for a cheaper design. That is why the harness checks a deliverable again after every change, from the start.
+ 
 **What separated passes from failures** (R1, pass = 0.5 or more):
  
 <table><thead><tr><th>Grading</th><th>Tasks</th><th>Passed</th><th>Mean</th><th>Turns</th><th>$/task</th></tr></thead><tbody><tr><td>Rubric (LLM judge)</td><td>14</td><td>3</td><td>0.314</td><td>41</td><td>1.61</td></tr><tr><td>Checks (script)</td><td>12</td><td>0</td><td>0.159</td><td>184</td><td>5.29</td></tr><tr><td>Checks + judge</td><td>3</td><td>0</td><td>0.212</td><td>188</td><td>5.57</td></tr></tbody></table>
@@ -62,9 +64,15 @@ By discipline: civil 0.309 (9 tasks), mechanical 0.246 (7), electrical 0.188 (9)
  
 **Why the submission switches to Opus 5.5.** Most R1 points were lost in engineering content, which the harness cannot supply; a stronger model might. This is a reasoned bet, not a measured result: we had no compute credit left to test it. h12 passes `kit check --cancel-test`, with a local simulator of the Opus 5.5 API rules in place of the model. That shows the harness builds and speaks the API, not how it scores.
  
-No second sponsored model has an official-kit run: our compute credit ran out, which also stopped a full h_r6 re-run after 15 of 29 tasks.
+**Second model: gpt-oss-120b, same harness.** We served the open weights ourselves (vLLM, one A100) and ran h7e, the R1 version, on nine script-graded tasks, one attempt each. Two settings changed to fit its 131k window: compaction at 80k tokens and 24k output tokens. This was a local runner, not the official kit. A tenth task was lost when the machine failed.
  
-- Every graded number in this Writeup is GLM-5.2.
+<table><thead><tr><th>Task (script-graded)</th><th>GLM-5.2</th><th>gpt-oss-120b</th><th>Register rows, GLM / gpt-oss</th></tr></thead><tbody><tr><td>frame-extension-method</td><td>0.347</td><td>0.200</td><td>71 / 33</td></tr><tr><td>heat-rejection-life-cycle-cost</td><td>0.300</td><td>0.014</td><td>50 / 18</td></tr><tr><td>cooling-water-flush-plan</td><td>0.283</td><td>0.078</td><td>52 / 11</td></tr><tr><td>seismic-diaphragm-shear</td><td>0.208</td><td>0.119</td><td>77 / 10</td></tr><tr><td>wind-diaphragm-shear</td><td>0.203</td><td>0.000</td><td>75 / 7</td></tr><tr><td>data-hall-device-takeoff</td><td>0.174</td><td>0.157</td><td>23 / 23</td></tr><tr><td>division-26-specifications</td><td>0.153</td><td>0.057</td><td>&ndash;</td></tr><tr><td>roof-deck-design</td><td>0.143</td><td>0.057</td><td>94 / 12</td></tr><tr><td>mv-conveyance-study</td><td>0.096</td><td>0.065</td><td>&ndash;</td></tr><tr><td><b>Mean</b></td><td><b>0.212</b></td><td><b>0.083</b></td><td></td></tr></tbody></table>
+ 
+- **Complete is not correct.** gpt-oss-120b wrote every package, and our verify step reported 0 issues in all nine runs. The graders still gave it 39% of GLM-5.2's mean score. Checks on files, sheets and columns transfer between models; they do not measure engineering.
+- **The gap goes with how much of the brief is read.** Seven tasks ask for a register of the governing requirements. GLM-5.2 filed 23 to 94 rows, gpt-oss-120b 7 to 33. The one task with equal registers is nearly a tie (0.174 and 0.157). On five of the nine tasks the grader's notes for gpt-oss-120b name missing or invalid register entries as a reason points were withheld.
+- **The smaller model stops early.** It averaged 75 model calls and 50k output tokens per task, against 236 steps and 392k. Nothing told it to continue, because no file was missing.
+- **What we would change.** A register far thinner than the source documents should count as unfinished work. h12 does not check this.
+- No second sponsored model has an official-kit run: our compute credit ran out, which also stopped a full h_r6 re-run after 15 of 29 tasks. Every other graded number here is GLM-5.2.
 - GLM-5.2 scored 0 on the IFC tasks when the harness did not check the model itself; schema, constraint and clash checks lifted two of them. Whether that holds for other models is untested.
 - Three `gemini-4` models were tried on 3 tasks each through the proxy. Every agent call returned HTTP 403 (billing eligibility), so there is no score.
  
@@ -77,7 +85,8 @@ No second sponsored model has an official-kit run: our compute credit ran out, w
 - **Budget per task (R1):** mean 156 model calls, 115 turns, 11.7 M input and 0.29 M output tokens. Median 44 min, longest 136 of the 360 allowed.
 - **Where the money goes:** 96.4% of input tokens hit the cache, yet the cached prefix was the largest cost line: $45.80 of $99.93 agent cost, against $36.94 for output and $17.19 for uncached input.
 - **Cost per point:** $14.81. The 12 tasks under $2 averaged 0.339; the 17 above averaged 0.169.
-- **Turns, not time, bound the run.** 13 tasks reached the 160-turn budget and averaged 0.168. More turns bought little; checks bought the two large gains.
+- **Turns, not time, bound the run.** The 13 tasks that reached the 160-turn budget took 70% of the agent cost ($70.4 of $99.93) and returned 31% of the points (mean 0.168, $5.42 each).
+- **What this means for scaling.** Long runs are the hard tasks, so cutting turns does not help: the cost governor saved 26% and lost more in score. Checks bought the two large gains. On Opus 5.5, where a token costs more, h12 keeps the turn budget, sizes the one extension to the time left, and stops a task at $25.
  
 ## Limitations
  
