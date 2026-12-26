@@ -1,7 +1,7 @@
 - Repo: https://github.com/bki-labs/ple-sitecheck
 - Commit: see the Kaggle Writeup (harness h12)
 - model_api: google-cloud/claude-opus-5-5
-- `artifacts/` and every dev score below: harness h7e (commit 1630f69b9ca19c9c5dbc49de83107aaf906e98c5) on google-cloud/glm-5.2, GLM-5.2 also as local judge. **h12 has no dev-set score, and we have not run it on the real Opus 5.5.**
+- `artifacts/` and every dev score below unless marked otherwise: harness h7e (commit 1630f69b9ca19c9c5dbc49de83107aaf906e98c5) on google-cloud/glm-5.2, GLM-5.2 also as local judge. **h12 has no dev-set score, and we have not run it on the real Opus 5.5.**
 - Dev score (h7e, GLM-5.2; 29 tasks, one attempt each, run R1): **0.239** | $3.55 per task | median 44 min per task
  
 **Problem and approach.** PLE tasks ask for engineering deliverables (workbooks, memos, drawings, IFC models) from a brief and a folder of project documents. On site, a *hold point* is a stage where work stops until it has been inspected. ple-sitecheck puts hold points around the kit's `custom-openai` loop: the harness, not the model, opens every deliverable and checks it before the finish.
