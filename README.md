@@ -93,7 +93,7 @@ model, set `model_api: openai-compatible/<name>` and `model_base_url` in
 
 | Model | Dev-set score | $/task | Notes |
 |---|---|---|---|
-| `google-cloud/claude-opus-5-5` (submitted, harness h12) | not measured | not measured | no dev run on this model |
+| `google-cloud/claude-opus-5-5` (submitted, harness h13) | not measured | not measured | no official-kit run; local test of the model on 8 tasks in the write-up |
 | `google-cloud/glm-5.2` (harness h7e, commit `1630f69`) | 0.239 (29 tasks, one attempt each) | 3.55 | run R1, local judge GLM-5.2 |
 
 Scores come from the kit's `eval/run.py` on the public dev set with GLM-5.2
@@ -107,15 +107,19 @@ by an earlier version, harness h7e (commit `1630f69`) on GLM-5.2: run R1 on
 --regrade`) plus a run of the 4 tasks whose task images had not finished
 building during R1. `writeup/results_real.csv` lists every graded trial.
 
-## Harness h12 (this commit)
+## Harness h13 (this commit)
 
-h12 is h7e plus the changes made after run R1: IFC schema and clash checks, a
+h13 is h7e plus the changes made after run R1: IFC schema and clash checks, a
 script re-run at verify, a self-check gate on the brief's hard constraints,
 draft gates at 25%, 50% and 75% of the budget, zip-member checks and
 re-packing, a gate on untouched starter files, and repeated method rules from
-the brief. Each has a switch in `submission.yaml`; `"0"` turns it off. h12
+the brief. Each has a switch in `submission.yaml`; `"0"` turns it off. New in
+h13: a register pass (`REGISTER_PASS`, `listpass.py`). When the brief asks for a
+list of requirements, a second conversation with a fresh context rebuilds it,
+one requirement per row, and the earlier files are put back if it does not
+finish cleanly. h13
 passes `kit check --cancel-test` with a local simulator of the Opus 5.5 API
-rules (`scripts/opus_mock.py`); it has not run on the real model.
+rules (`scripts/opus_mock.py`); the harness loop has not run on the real model.
 
 ## Changes in 0.2.0
 
