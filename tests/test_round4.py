@@ -23,6 +23,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import checklist  # pylint: disable=g-import-not-at-top,wrong-import-position
 import engine  # pylint: disable=g-import-not-at-top,wrong-import-position
 import harness  # pylint: disable=g-import-not-at-top,wrong-import-position
+import listpass  # pylint: disable=g-import-not-at-top,wrong-import-position
 import selfcheck  # pylint: disable=g-import-not-at-top,wrong-import-position
 import toolbox # pylint: disable=g-import-not-at-top,wrong-import-position
 import verify  # pylint: disable=g-import-not-at-top,wrong-import-position
@@ -421,6 +422,44 @@ for k in kinds:
     check("run your self-check script" in note and "self-check" not in h8.after_tools(harness.FIRST_DRAFT_TURN, None), "SELF_CHECK: the first-draft nudge asks for the measured values, only with the switch on")
   finally:
     harness.SELF_CHECK, harness.ENG_REVIEW, selfcheck.ROUNDS, harness.TURN_EXTEND_ROUNDS, harness.FINISH_GATE = saved
+
+  # ---- REGISTER_PASS: a second conversation over the requirements list, undone when it does not finish cleanly
+  check(all(listpass.asked(x) for x in ("`constraint_register.csv`: one row each", "**Register** - what you applied", "a compliance matrix"))
+        and not any(listpass.asked(x) for x in ("the slab re-registers the grid", "give the register response", "size the beam")),
+        "REGISTER_PASS: runs only for a brief that asks for the list")
+
+  class FakeAgent:
+    plan = "done"
+
+    def __init__(self, session, system, opening, hooks, max_turns=0):
+      self.session, self.hooks, self.turn, self.failure = session, hooks, 3, ""
+
+    async def run(self):
+      self.session.final_message = "list only"
+      if self.plan == "broken":
+        self.session.files.clear()
+      if self.plan == "limit":
+        return ""
+      await self.hooks.on_final("ok", 3)
+      await self.hooks.on_final("ok", 4)
+      return await self.hooks.on_final("ok", 5) or "ok"
+
+  brief_lp = "Write /out/report.md and a compliance matrix."
+  keep = (listpass.ENABLED, engine.Agent)
+  try:
+    engine.Agent = FakeAgent
+    for on, plan, restored in ((False, "done", None), (True, "done", False), (True, "limit", True), (True, "broken", True)):
+      listpass.ENABLED, FakeAgent.plan = on, plan
+      sl = BoxSession({"/out/report.md": report_md})
+      sl.final_message = "summary"
+      before = await verify.verify(sl, cl_sc)
+      n0 = len(sl.execs)
+      await listpass.run(sl, cl_sc, "", brief_lp, "", before)
+      tars = [c for c in sl.execs[n0:] if c.startswith("tar -x")]
+      check(sl.final_message == "summary" and (bool(tars) == bool(restored)) and (on or len(sl.execs) == n0),
+            f"REGISTER_PASS {'on' if on else 'off'}, {plan}: earlier files put back = {bool(tars)}, summary kept")
+  finally:
+    listpass.ENABLED, engine.Agent = keep
 
   print(f"\n{len(FAILS)} failures")
   return 1 if FAILS else 0

@@ -55,6 +55,7 @@ from typing import Any
 
 import checklist as checklist_mod
 import engine
+import listpass
 import selfcheck
 import taskbridge
 import toolbox
@@ -1082,6 +1083,11 @@ async def solve(session: taskbridge.Session) -> str:
           report = await verify.verify(session, cl)
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
+  if not failure:
+    try:
+      report = await listpass.run(session, cl, system, session.instruction, brief, report)
+    except (taskbridge.TaskError, taskbridge.Cancelled) as exc:
+      await session.log(f"register pass: stopped: {exc}")
   if SELF_CHECK and not failure.startswith("task container") and (left is None or left > 4):
     try:
       state, lines, rows = await hooks._selfcheck()  # pylint: disable=protected-access
